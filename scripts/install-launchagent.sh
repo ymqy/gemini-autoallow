@@ -11,28 +11,32 @@ else
   REAL_HOME="$HOME"
 fi
 
-APP_DIR="$REAL_HOME/Applications/$APP_NAME"
-CONTENTS_DIR="$APP_DIR/Contents"
-MACOS_DIR="$CONTENTS_DIR/MacOS"
-BIN_PATH="$MACOS_DIR/gemini-autoallow"
+BUILD_DIR="${BUILD_DIR:-$ROOT_DIR/.build}"
+APPS_PARENT="$REAL_HOME/Applications"
+APP_DIR="$APPS_PARENT/$APP_NAME"
+BIN_PATH="$APP_DIR/Contents/MacOS/gemini-autoallow"
 LOG_DIR="$REAL_HOME/.config/gemini-autoallow/logs"
 PLIST_DIR="$REAL_HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/$LABEL.plist"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 echo "==> Building release binary..."
 cd "$ROOT_DIR"
-if [[ ! -x ".build/release/gemini-autoallow" ]]; then
-  swift build -c release --disable-sandbox --product gemini-autoallow
-else
-  swift build -c release --disable-sandbox --product gemini-autoallow
-fi
+swift build -c release --scratch-path "$BUILD_DIR" --disable-sandbox --product gemini-autoallow
+BIN_SRC="$(swift build -c release --scratch-path "$BUILD_DIR" --disable-sandbox --show-bin-path)/gemini-autoallow"
 
-echo "==> Packaging $APP_DIR..."
-mkdir -p "$MACOS_DIR" "$LOG_DIR"
-cp -f ".build/release/gemini-autoallow" "$BIN_PATH"
-chmod +x "$BIN_PATH"
+STAGE_ROOT="$(mktemp -d /tmp/gemini-autoallow-stage.XXXXXX)"
+trap 'rm -rf "$STAGE_ROOT"' EXIT
+STAGE_APP="$STAGE_ROOT/$APP_NAME"
+mkdir -p "$STAGE_APP/Contents/MacOS" "$APPS_PARENT" "$LOG_DIR"
+chmod 755 "$APPS_PARENT" 2>/dev/null || true
+xattr -d com.apple.quarantine "$APPS_PARENT" 2>/dev/null || true
 
-cat > "$CONTENTS_DIR/Info.plist" <<EOF
+cp -f "$BIN_SRC" "$STAGE_APP/Contents/MacOS/gemini-autoallow"
+chmod 755 "$STAGE_APP/Contents/MacOS/gemini-autoallow"
+printf 'APPL????' > "$STAGE_APP/Contents/PkgInfo"
+
+cat > "$STAGE_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -48,9 +52,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>1.0.2</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -61,8 +65,20 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP_DIR"
-echo "==> Packaged & signed: $APP_DIR"
+xattr -cr "$STAGE_APP" 2>/dev/null || true
+codesign --force --deep --sign - "$STAGE_APP"
+codesign --verify --deep --strict "$STAGE_APP"
+
+echo "==> Verifying Release Menu Bar UI initialization..."
+"$STAGE_APP/Contents/MacOS/gemini-autoallow" --verify-ui
+
+echo "==> Installing $APP_DIR atomically..."
+rm -rf "$APP_DIR"
+mv "$STAGE_APP" "$APP_DIR"
+xattr -cr "$APP_DIR" 2>/dev/null || true
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -f -R -trusted "$APP_DIR" 2>/dev/null || true
+fi
 
 EXTRA_ARGS=""
 for arg in "$@"; do
@@ -97,15 +113,16 @@ EOF
 then
   GUI_DOMAIN="gui/$(id -u)"
   launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
-  if launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null; then
-    echo "==> Registered & started LaunchAgent: $PLIST_PATH"
-  else
-    echo "==> LaunchAgent plist written to $PLIST_PATH; starting app via open..."
-    open "$APP_DIR" || true
-  fi
+  pkill -f "GeminiAutoAllow.app/Contents/MacOS/gemini-autoallow" 2>/dev/null || true
+  : > "$LOG_DIR/daemon.log"
+  : > "$LOG_DIR/daemon.err.log"
+  launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH"
+  launchctl kickstart -kp "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
+  sleep 1
+  echo "==> LaunchAgent started! Live startup log:"
+  cat "$LOG_DIR/daemon.log"
 else
-  echo "==> Skipping ~/Library/LaunchAgents write (sandboxed shell); starting app directly..."
-  open "$APP_DIR" || true
+  echo "==> Updated & verified $APP_DIR."
 fi
 
 echo "==> Done!"

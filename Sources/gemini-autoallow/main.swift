@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 import GeminiAutoAllowCore
 
@@ -13,6 +14,7 @@ struct DaemonOptions {
     var modeOverride: OperatingMode?
     var runOnce: Bool = false
     var headless: Bool = false
+    var verifyUI: Bool = false
     var enhance: Bool = false
     var promptTrust: Bool = false
     var allowWithoutDeny: Bool = false
@@ -72,6 +74,8 @@ struct DaemonOptions {
                 o.runOnce = true
             case "--headless":
                 o.headless = true
+            case "--verify-ui":
+                o.verifyUI = true
             case "--enhance":
                 o.enhance = true
             case "--prompt-trust":
@@ -81,7 +85,6 @@ struct DaemonOptions {
             case "-h", "--help":
                 o.showHelp = true
             default:
-                // Ignore macOS LaunchServices -psn_* arguments when launched from .app bundle
                 if arg.hasPrefix("-psn_") {
                     break
                 }
@@ -138,7 +141,7 @@ let engineConfig = AutoAllowEngine.Config(
     nodeBudget: options.nodeBudget,
     enhanceAccessibility: options.enhance,
     allowWithoutDeny: options.allowWithoutDeny,
-    persistPreferences: !options.runOnce
+    persistPreferences: !(options.runOnce || options.verifyUI)
 )
 let engine = AutoAllowEngine(
     config: engineConfig,
@@ -157,12 +160,25 @@ if options.runOnce {
     exit(0)
 }
 
+// Terminate any stale/duplicate GeminiAutoAllow instances so only one Menu Bar icon exists.
+func terminateStaleInstances() {
+    let myPID = getpid()
+    for running in NSWorkspace.shared.runningApplications
+    where running.bundleIdentifier == "io.local.gemini-autoallow" && running.processIdentifier != myPID {
+        syncLog.info("terminating stale instance pid=\(running.processIdentifier)")
+        if !running.terminate() {
+            _ = running.forceTerminate()
+        }
+    }
+}
+
 // 2. Headless CLI daemon mode
 if options.headless {
     guard engine.refreshTrustAndAttachment(promptTrust: options.promptTrust) else {
         syncLog.error("Accessibility permission not granted. Re-run with --prompt-trust or enable in System Settings.")
         exit(2)
     }
+    terminateStaleInstances()
     syncLog.info("gemini-autoallow started in headless mode (\(engine.snapshot.mode.rawValue))")
     engine.start()
 
@@ -184,16 +200,37 @@ if options.headless {
     exit(0)
 }
 
-// 3. Default Menu Bar Agent mode (NSStatusItem, hidden from Dock via .accessory policy)
+// 3. Default Menu Bar Agent mode (NSStatusItem, hidden from Dock via .accessory policy).
+// CRITICAL: NSApplication.delegate is `weak`! Hold a global strong reference so `-O` release
+// optimization never deallocates MenuBarController before `app.run()` enters the main loop.
+@MainActor var retainedMenuController: MenuBarController?
+
 if options.promptTrust {
     _ = isTrustedAXClient(prompt: true)
 }
 
 MainActor.assumeIsolated {
+    if !options.verifyUI {
+        terminateStaleInstances()
+    }
+
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let menuController = MenuBarController(engine: engine)
-    app.delegate = menuController
+
+    let controller = MenuBarController(engine: engine)
+    retainedMenuController = controller
+    app.delegate = controller
+
+    DispatchQueue.main.async {
+        if options.verifyUI {
+            let result = controller.verifyMenuStructureAndReport()
+            syncLog.info("VERIFY-UI result: button=\(result.hasButton) menuItems=\(result.itemCount)")
+            let code: Int32 = (result.hasButton && result.itemCount >= 8) ? 0 : 3
+            exit(code)
+        } else {
+            controller.ensureStarted()
+        }
+    }
 
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
@@ -208,6 +245,8 @@ MainActor.assumeIsolated {
     sigint.resume()
     sigterm.resume()
 
-    syncLog.info("gemini-autoallow Menu Bar agent started")
-    app.run()
+    syncLog.info("gemini-autoallow Menu Bar agent started (pid=\(getpid()))")
+    withExtendedLifetime(controller) {
+        app.run()
+    }
 }

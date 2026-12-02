@@ -8,8 +8,9 @@ import GeminiAutoAllowCore
 @MainActor
 final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let engine: AutoAllowEngine
-    private var statusItem: NSStatusItem!
+    private var statusItem: NSStatusItem?
     private let menu = NSMenu()
+    private var initialized = false
     private let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
@@ -22,10 +23,18 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        ensureStarted()
+    }
+
+    func ensureStarted() {
+        guard !initialized else { return }
+        initialized = true
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         menu.delegate = self
         menu.autoenablesItems = false
-        statusItem.menu = menu
+        item.menu = menu
+        self.statusItem = item
 
         engine.onStateChange = { [weak self] state in
             Task { @MainActor in
@@ -35,10 +44,34 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         engine.start()
         renderStatusBarButton(with: engine.snapshot)
+        let hasButton = (item.button != nil)
+        engine.syncLog.info(
+            "menu bar status item live: button=\(hasButton) state=\(describeRunState(engine.snapshot.runState)) mode=\(engine.snapshot.mode.rawValue)"
+        )
+    }
+
+    func verifyMenuStructureAndReport() -> (hasButton: Bool, itemCount: Int) {
+        ensureStarted()
+        menuNeedsUpdate(menu)
+        let hasButton = (statusItem?.button != nil)
+        return (hasButton, menu.items.count)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let statusItem {
+            NSStatusBar.system.removeStatusItem(statusItem)
+        }
+        statusItem = nil
         engine.stop()
+    }
+
+    private func describeRunState(_ state: DaemonRunState) -> String {
+        switch state {
+        case .untrusted: return "untrusted"
+        case .paused: return "paused"
+        case .waitingForGemini: return "waitingForGemini"
+        case .guarding(let pid): return "guarding(pid=\(pid))"
+        }
     }
 
     // MARK: - Status Bar Icon & Badge Rendering
@@ -57,11 +90,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             switch state.runState {
             case .untrusted:
-                symbolName = "lock.shield"
-                badgeText = " !"
-                accessibilityLabel = "Gemini AutoAllow：未授予辅助功能权限"
+                symbolName = "lock.shield.fill"
+                badgeText = " 授权"
+                accessibilityLabel = "Gemini AutoAllow：点击授予辅助功能权限"
             case .paused:
-                symbolName = "pause.circle"
+                symbolName = "pause.circle.fill"
                 accessibilityLabel = "Gemini AutoAllow：已暂停"
             case .waitingForGemini:
                 symbolName = "bolt.shield"
@@ -77,16 +110,19 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
         if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibilityLabel)?
             .withSymbolConfiguration(config) {
             image.isTemplate = true
             button.image = image
             button.imagePosition = badgeText.isEmpty ? .imageOnly : .imageLeading
+        } else {
+            // Fallback text title if SF Symbol ever fails to load
+            button.image = nil
+            badgeText = "GA" + badgeText
         }
         button.title = badgeText
-        button.appearsDisabled = (state.runState == .paused || state.runState == .waitingForGemini)
-            && !state.hasUnreadBlockedAlert
+        button.appearsDisabled = false
         button.toolTip = accessibilityLabel
     }
 
