@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import GeminiAutoAllowCore
@@ -212,18 +213,15 @@ struct GeminiAutoAllowTests {
         engine.setPaused(true)
         #expect(engine.snapshot.isPaused)
 
-        // Record blocked event -> raises unread alert badge for Menu Bar
         engine.recordSyntheticEventForTesting(
             ActivityEntry(kind: .blocked, fingerprint: "b1", commandPreview: "rm -rf ~", fullCommand: "rm -rf ~", reason: "outside /tmp")
         )
         #expect(engine.snapshot.blockedCount == 1)
         #expect(engine.snapshot.hasUnreadBlockedAlert == true)
 
-        // Opening menu acknowledges unread badge
         engine.acknowledgeAlerts()
         #expect(engine.snapshot.hasUnreadBlockedAlert == false)
 
-        // Verify history ring buffer cap (maxHistoryCount = 3)
         for i in 1...4 {
             engine.recordSyntheticEventForTesting(
                 ActivityEntry(kind: .allowed, fingerprint: "a\(i)", commandPreview: "cmd \(i)", fullCommand: "cmd \(i)", reason: "ok")
@@ -235,5 +233,51 @@ struct GeminiAutoAllowTests {
 
         engine.clearHistoryAndCache()
         #expect(engine.snapshot.recentEntries.isEmpty)
+    }
+
+    @Test("MenuBarController builds complete dropdown menu and symbols across all 5 states")
+    @MainActor
+    func menuBarControllerRendersAllStatesAndMenuItems() {
+        let engine = AutoAllowEngine(
+            config: .init(persistPreferences: false),
+            initialMode: .standard
+        )
+        let controller = MenuBarController(engine: engine)
+        let testMenu = NSMenu()
+
+        // 1. Untrusted state includes explicit permission grant action
+        let untrustedSnap = EngineSnapshot(runState: .untrusted, mode: .standard)
+        let untrustedSpec = MenuBarController.presentation(for: untrustedSnap)
+        #expect(untrustedSpec.symbolName == "exclamationmark.shield.fill")
+        controller.populateMenu(testMenu, with: untrustedSnap)
+        #expect(testMenu.items.contains(where: { $0.title == "授予辅助功能权限…" }))
+
+        // 2. Guarding state with activity feed & count badge
+        let guardingSnap = EngineSnapshot(
+            runState: .guarding(pid: 12345),
+            mode: .standard,
+            showCountInMenuBar: true,
+            allowedCount: 5,
+            blockedCount: 1,
+            recentEntries: [
+                ActivityEntry(kind: .allowed, fingerprint: "f1", commandPreview: "git status", fullCommand: "git status", reason: "ok"),
+                ActivityEntry(kind: .blocked, fingerprint: "f2", commandPreview: "sudo ls", fullCommand: "sudo ls", reason: "sudo"),
+            ]
+        )
+        let guardingSpec = MenuBarController.presentation(for: guardingSnap)
+        #expect(guardingSpec.symbolName == "bolt.shield.fill")
+        #expect(guardingSpec.badgeText == "5")
+        controller.populateMenu(testMenu, with: guardingSnap)
+        #expect(testMenu.items.contains(where: { $0.title.contains("正在守护 Gemini (PID 12345)") }))
+        #expect(testMenu.items.contains(where: { $0.title.contains("git status") }))
+        #expect(testMenu.items.contains(where: { $0.title.contains("sudo ls") }))
+        #expect(testMenu.items.contains(where: { $0.title == "清空记录与拦截冷却缓存" }))
+
+        // 3. Unread blocked alert overrides symbol to warning badge
+        var alertSnap = guardingSnap
+        alertSnap.hasUnreadBlockedAlert = true
+        let alertSpec = MenuBarController.presentation(for: alertSnap)
+        #expect(alertSpec.symbolName == "exclamationmark.shield.fill")
+        #expect(alertSpec.badgeText == "!")
     }
 }

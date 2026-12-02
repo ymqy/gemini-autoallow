@@ -14,7 +14,6 @@ struct DaemonOptions {
     var modeOverride: OperatingMode?
     var runOnce: Bool = false
     var headless: Bool = false
-    var verifyUI: Bool = false
     var enhance: Bool = false
     var promptTrust: Bool = false
     var allowWithoutDeny: Bool = false
@@ -74,8 +73,6 @@ struct DaemonOptions {
                 o.runOnce = true
             case "--headless":
                 o.headless = true
-            case "--verify-ui":
-                o.verifyUI = true
             case "--enhance":
                 o.enhance = true
             case "--prompt-trust":
@@ -119,6 +116,12 @@ struct DaemonOptions {
     """
 }
 
+@MainActor
+enum AppRuntimeHolder {
+    static var controller: MenuBarController?
+    static var launchObserver: NSObjectProtocol?
+}
+
 let syncLog = SyncLogger()
 let options: DaemonOptions
 do {
@@ -141,7 +144,7 @@ let engineConfig = AutoAllowEngine.Config(
     nodeBudget: options.nodeBudget,
     enhanceAccessibility: options.enhance,
     allowWithoutDeny: options.allowWithoutDeny,
-    persistPreferences: !(options.runOnce || options.verifyUI)
+    persistPreferences: !options.runOnce
 )
 let engine = AutoAllowEngine(
     config: engineConfig,
@@ -188,8 +191,6 @@ if options.headless {
 }
 
 // 3. Default Menu Bar Agent mode (NSStatusItem, hidden from Dock via .accessory policy).
-@MainActor var retainedMenuController: MenuBarController?
-
 if options.promptTrust {
     _ = isTrustedAXClient(prompt: true)
 }
@@ -199,17 +200,18 @@ MainActor.assumeIsolated {
     app.setActivationPolicy(.accessory)
 
     let controller = MenuBarController(engine: engine)
-    retainedMenuController = controller
+    AppRuntimeHolder.controller = controller
     app.delegate = controller
 
-    if options.verifyUI {
-        let result = controller.verifyMenuStructureAndReport()
-        syncLog.info("VERIFY-UI result: button=\(result.hasButton) menuItems=\(result.itemCount)")
-        let code: Int32 = (result.hasButton && result.itemCount >= 8) ? 0 : 3
-        exit(code)
+    AppRuntimeHolder.launchObserver = NotificationCenter.default.addObserver(
+        forName: NSApplication.didFinishLaunchingNotification,
+        object: app,
+        queue: .main
+    ) { _ in
+        MainActor.assumeIsolated {
+            AppRuntimeHolder.controller?.ensureStarted()
+        }
     }
-
-    controller.ensureStarted()
 
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
@@ -224,7 +226,7 @@ MainActor.assumeIsolated {
     sigint.resume()
     sigterm.resume()
 
-    syncLog.info("gemini-autoallow Menu Bar agent started (pid=\(getpid()))")
+    syncLog.info("gemini-autoallow Menu Bar agent starting (pid=\(getpid()))")
     withExtendedLifetime(controller) {
         app.run()
     }

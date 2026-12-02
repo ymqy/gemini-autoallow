@@ -1,15 +1,14 @@
 import AppKit
 import Foundation
-import GeminiAutoAllowCore
 
 /// Native macOS Menu Bar controller (`NSStatusItem` + `NSMenuDelegate`).
 /// Zero steady-state CPU: icon updates only on engine state transitions, and
 /// menu items rebuild lazily inside `menuNeedsUpdate(_:)` when clicked.
 @MainActor
-final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let engine: AutoAllowEngine
+public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    public let engine: AutoAllowEngine
     private var statusItem: NSStatusItem?
-    private let menu = NSMenu()
+    public let menu = NSMenu()
     private var initialized = false
     private let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -17,22 +16,30 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return f
     }()
 
-    init(engine: AutoAllowEngine) {
+    public init(engine: AutoAllowEngine) {
         self.engine = engine
         super.init()
+        menu.delegate = self
+        menu.autoenablesItems = false
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    public func applicationDidFinishLaunching(_ notification: Notification) {
         ensureStarted()
     }
 
-    func ensureStarted() {
+    /// When the user opens `GeminiAutoAllow.app` again from Finder or Spotlight,
+    /// pop open the Menu Bar menu so they immediately see the live status.
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        ensureStarted()
+        statusItem?.button?.performClick(nil)
+        return false
+    }
+
+    public func ensureStarted() {
         guard !initialized else { return }
         initialized = true
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        menu.delegate = self
-        menu.autoenablesItems = false
         item.menu = menu
         self.statusItem = item
 
@@ -46,26 +53,19 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderStatusBarButton(with: engine.snapshot)
         let hasButton = (item.button != nil)
         engine.syncLog.info(
-            "menu bar status item live: button=\(hasButton) state=\(describeRunState(engine.snapshot.runState)) mode=\(engine.snapshot.mode.rawValue)"
+            "menu bar status item live: button=\(hasButton) state=\(Self.describeRunState(engine.snapshot.runState)) mode=\(engine.snapshot.mode.rawValue)"
         )
     }
 
-    func verifyMenuStructureAndReport() -> (hasButton: Bool, itemCount: Int) {
-        ensureStarted()
-        menuNeedsUpdate(menu)
-        let hasButton = (statusItem?.button != nil)
-        return (hasButton, menu.items.count)
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
+    public func applicationWillTerminate(_ notification: Notification) {
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
         }
-        statusItem = nil
+        self.statusItem = nil
         engine.stop()
     }
 
-    private func describeRunState(_ state: DaemonRunState) -> String {
+    public static func describeRunState(_ state: DaemonRunState) -> String {
         switch state {
         case .untrusted: return "untrusted"
         case .paused: return "paused"
@@ -74,72 +74,120 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: - Pure presentation mapping (unit-testable without WindowServer)
+
+    public static func presentation(
+        for state: EngineSnapshot
+    ) -> (symbolName: String, badgeText: String, headline: String, accessibilityLabel: String) {
+        if state.hasUnreadBlockedAlert {
+            return (
+                symbolName: "exclamationmark.shield.fill",
+                badgeText: "!",
+                headline: statusHeadline(for: state),
+                accessibilityLabel: "Gemini AutoAllow：已拦截高危命令，待确认"
+            )
+        }
+
+        switch state.runState {
+        case .untrusted:
+            return (
+                symbolName: "exclamationmark.shield.fill",
+                badgeText: "",
+                headline: "🔴 未授予辅助功能权限",
+                accessibilityLabel: "Gemini AutoAllow：点击授予辅助功能权限"
+            )
+        case .paused:
+            return (
+                symbolName: "pause.circle.fill",
+                badgeText: "",
+                headline: "⏸ 已暂停自动审批（0% CPU）",
+                accessibilityLabel: "Gemini AutoAllow：已暂停"
+            )
+        case .waitingForGemini:
+            return (
+                symbolName: "bolt.shield",
+                badgeText: "",
+                headline: "⚪️ 待机中：等待 Gemini 启动（0% CPU）",
+                accessibilityLabel: "Gemini AutoAllow：等待 Gemini 启动"
+            )
+        case .guarding(let pid):
+            let symbol = state.justClickedFlash ? "checkmark.shield.fill" : "bolt.shield.fill"
+            var badge = ""
+            if state.mode == .dryRun {
+                badge = "演"
+            } else if state.showCountInMenuBar && state.allowedCount > 0 {
+                badge = "\(state.allowedCount)"
+            }
+            let head = (state.mode == .dryRun)
+                ? "🔵 演练守护中 · Gemini (PID \(pid))"
+                : "🟢 正在守护 Gemini (PID \(pid))"
+            return (
+                symbolName: symbol,
+                badgeText: badge,
+                headline: head,
+                accessibilityLabel: "Gemini AutoAllow：正在守护 Gemini"
+            )
+        }
+    }
+
+    public static func statusHeadline(for state: EngineSnapshot) -> String {
+        switch state.runState {
+        case .untrusted:
+            return "🔴 未授予辅助功能权限"
+        case .paused:
+            return "⏸ 已暂停自动审批（0% CPU）"
+        case .waitingForGemini:
+            return "⚪️ 待机中：等待 Gemini 启动（0% CPU）"
+        case .guarding(let pid):
+            if state.mode == .dryRun {
+                return "🔵 演练守护中 · Gemini (PID \(pid))"
+            }
+            return "🟢 正在守护 Gemini (PID \(pid))"
+        }
+    }
+
     // MARK: - Status Bar Icon & Badge Rendering
 
     private func renderStatusBarButton(with state: EngineSnapshot) {
-        guard let button = statusItem?.button else { return }
+        guard let item = statusItem, let button = item.button else { return }
+        let spec = Self.presentation(for: state)
 
-        let symbolName: String
-        var badgeText = ""
-        let accessibilityLabel: String
-
-        if state.hasUnreadBlockedAlert {
-            symbolName = "exclamationmark.shield.fill"
-            badgeText = " !"
-            accessibilityLabel = "Gemini AutoAllow：已拦截高危命令，待确认"
-        } else {
-            switch state.runState {
-            case .untrusted:
-                symbolName = "lock.shield.fill"
-                badgeText = " 授权"
-                accessibilityLabel = "Gemini AutoAllow：点击授予辅助功能权限"
-            case .paused:
-                symbolName = "pause.circle.fill"
-                accessibilityLabel = "Gemini AutoAllow：已暂停"
-            case .waitingForGemini:
-                symbolName = "bolt.shield"
-                accessibilityLabel = "Gemini AutoAllow：等待 Gemini 启动"
-            case .guarding:
-                symbolName = state.justClickedFlash ? "checkmark.shield.fill" : "bolt.shield.fill"
-                if state.mode == .dryRun {
-                    badgeText = " 演练"
-                } else if state.showCountInMenuBar && state.allowedCount > 0 {
-                    badgeText = " \(state.allowedCount)"
-                }
-                accessibilityLabel = "Gemini AutoAllow：正在守护 Gemini"
-            }
-        }
+        // Keep compact square width when there is no text badge so MacBook notches don't hide it.
+        item.length = spec.badgeText.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
 
         let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibilityLabel)?
+        if let image = NSImage(systemSymbolName: spec.symbolName, accessibilityDescription: spec.accessibilityLabel)?
             .withSymbolConfiguration(config) {
             image.isTemplate = true
             button.image = image
-            button.imagePosition = badgeText.isEmpty ? .imageOnly : .imageLeading
+            button.imagePosition = spec.badgeText.isEmpty ? .imageOnly : .imageLeading
+            button.title = spec.badgeText.isEmpty ? "" : " \(spec.badgeText)"
         } else {
-            // Fallback text title if SF Symbol ever fails to load
+            item.length = NSStatusItem.variableLength
             button.image = nil
-            badgeText = "GA" + badgeText
+            button.title = spec.badgeText.isEmpty ? "GA" : "GA \(spec.badgeText)"
         }
-        button.title = badgeText
         button.appearsDisabled = false
-        button.toolTip = accessibilityLabel
+        button.toolTip = spec.accessibilityLabel
     }
 
     // MARK: - Lazy Menu Construction (only runs when user opens menu)
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
+    public func menuNeedsUpdate(_ menu: NSMenu) {
         _ = engine.refreshTrustAndAttachment(promptTrust: false)
         engine.acknowledgeAlerts()
+        populateMenu(menu, with: engine.snapshot)
+    }
 
-        let state = engine.snapshot
+    public func populateMenu(_ menu: NSMenu, with state: EngineSnapshot) {
         menu.removeAllItems()
+        let headline = Self.statusHeadline(for: state)
 
         // 1. Primary Status Header
-        let headerItem = NSMenuItem(title: statusHeadline(for: state), action: nil, keyEquivalent: "")
+        let headerItem = NSMenuItem(title: headline, action: nil, keyEquivalent: "")
         headerItem.isEnabled = false
         headerItem.attributedTitle = NSAttributedString(
-            string: statusHeadline(for: state),
+            string: headline,
             attributes: [
                 .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
                 .foregroundColor: NSColor.labelColor,
@@ -285,22 +333,6 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         quitItem.target = self
         menu.addItem(quitItem)
-    }
-
-    private func statusHeadline(for state: EngineSnapshot) -> String {
-        switch state.runState {
-        case .untrusted:
-            return "🔴 未授予辅助功能权限"
-        case .paused:
-            return "⏸ 已暂停自动审批（0% CPU）"
-        case .waitingForGemini:
-            return "⚪️ 待机中：等待 Gemini 启动（0% CPU）"
-        case .guarding(let pid):
-            if state.mode == .dryRun {
-                return "🔵 演练守护中 · Gemini (PID \(pid))"
-            }
-            return "🟢 正在守护 Gemini (PID \(pid))"
-        }
     }
 
     // MARK: - Menu Actions

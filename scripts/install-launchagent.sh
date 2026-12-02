@@ -52,11 +52,13 @@ cat > "$STAGE_APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.2</string>
+  <string>1.0.3</string>
   <key>CFBundleVersion</key>
-  <string>3</string>
+  <string>4</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
+  <key>LSMultipleInstancesProhibited</key>
+  <true/>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
@@ -65,12 +67,10 @@ cat > "$STAGE_APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+plutil -lint "$STAGE_APP/Contents/Info.plist" >/dev/null
 xattr -cr "$STAGE_APP" 2>/dev/null || true
 codesign --force --deep --sign - "$STAGE_APP"
 codesign --verify --deep --strict "$STAGE_APP"
-
-echo "==> Verifying Release Menu Bar UI initialization..."
-"$STAGE_APP/Contents/MacOS/gemini-autoallow" --verify-ui
 
 echo "==> Installing $APP_DIR atomically..."
 rm -rf "$APP_DIR"
@@ -113,16 +113,16 @@ EOF
 then
   GUI_DOMAIN="gui/$(id -u)"
   launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
-  pkill -f "GeminiAutoAllow.app/Contents/MacOS/gemini-autoallow" 2>/dev/null || true
+  killall gemini-autoallow 2>/dev/null || true
   : > "$LOG_DIR/daemon.log"
   : > "$LOG_DIR/daemon.err.log"
   launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH"
   launchctl kickstart -kp "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
   sleep 1
-  echo "==> LaunchAgent started! Live startup log:"
+  echo "==> LaunchAgent live startup log:"
   cat "$LOG_DIR/daemon.log"
 else
-  echo "==> Updated & verified $APP_DIR."
+  echo "==> Packaged & verified $APP_DIR."
 fi
 
 echo "==> Done!"
