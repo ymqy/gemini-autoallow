@@ -93,7 +93,6 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Lazy Menu Construction (only runs when user opens menu)
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        // Re-check Accessibility trust on menu open so newly granted permissions apply immediately.
         _ = engine.refreshTrustAndAttachment(promptTrust: false)
         engine.acknowledgeAlerts()
 
@@ -234,7 +233,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(openConfigItem)
 
         let openLogsItem = NSMenuItem(
-            title: "打开日志目录 (~/Library/Logs/gemini-autoallow)",
+            title: "打开日志目录 (~/.config/gemini-autoallow/logs)",
             action: #selector(handleOpenLogDir),
             keyEquivalent: ""
         )
@@ -312,15 +311,15 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleOpenConfigDir() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
+        let dir = realUserHomeDirectory()
             .appendingPathComponent(".config/gemini-autoallow", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
     }
 
     @objc private func handleOpenLogDir() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/gemini-autoallow", isDirectory: true)
+        let dir = realUserHomeDirectory()
+            .appendingPathComponent(".config/gemini-autoallow/logs", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
     }

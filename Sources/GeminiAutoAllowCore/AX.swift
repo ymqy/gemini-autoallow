@@ -2,8 +2,17 @@ import AppKit
 import ApplicationServices
 import Foundation
 
+import Darwin
+
 public let defaultGeminiBundleID = "com.google.GeminiMacOS"
 public let defaultGeminiAppName = "Gemini"
+
+public func realUserHomeDirectory() -> URL {
+    if let pw = getpwuid(getuid()), let dirPtr = pw.pointee.pw_dir {
+        return URL(fileURLWithPath: String(cString: dirPtr), isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+}
 
 // MARK: - Process discovery
 

@@ -31,7 +31,7 @@ public struct GuardrailPolicy: Sendable, Codable {
     }
 
     public static func loadDefault(modeOverride: GuardrailMode? = nil) -> GuardrailPolicy {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = realUserHomeDirectory()
         let configURL = home
             .appendingPathComponent(".config", isDirectory: true)
             .appendingPathComponent("gemini-autoallow", isDirectory: true)

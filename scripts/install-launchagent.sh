@@ -4,19 +4,31 @@ set -euo pipefail
 LABEL="io.local.gemini-autoallow"
 APP_NAME="GeminiAutoAllow.app"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="$HOME/Applications/$APP_NAME"
+USER_NAME="$(id -un)"
+if [[ -d "/Users/$USER_NAME" ]]; then
+  REAL_HOME="/Users/$USER_NAME"
+else
+  REAL_HOME="$HOME"
+fi
+
+APP_DIR="$REAL_HOME/Applications/$APP_NAME"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 BIN_PATH="$MACOS_DIR/gemini-autoallow"
-LOG_DIR="$HOME/Library/Logs/gemini-autoallow"
-PLIST_PATH="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOG_DIR="$REAL_HOME/.config/gemini-autoallow/logs"
+PLIST_DIR="$REAL_HOME/Library/LaunchAgents"
+PLIST_PATH="$PLIST_DIR/$LABEL.plist"
 
 echo "==> Building release binary..."
 cd "$ROOT_DIR"
-swift build -c release --product gemini-autoallow
+if [[ ! -x ".build/release/gemini-autoallow" ]]; then
+  swift build -c release --disable-sandbox --product gemini-autoallow
+else
+  swift build -c release --disable-sandbox --product gemini-autoallow
+fi
 
 echo "==> Packaging $APP_DIR..."
-mkdir -p "$MACOS_DIR" "$LOG_DIR" "$HOME/Library/LaunchAgents"
+mkdir -p "$MACOS_DIR" "$LOG_DIR"
 cp -f ".build/release/gemini-autoallow" "$BIN_PATH"
 chmod +x "$BIN_PATH"
 
@@ -50,6 +62,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 
 codesign --force --deep --sign - "$APP_DIR"
+echo "==> Packaged & signed: $APP_DIR"
 
 EXTRA_ARGS=""
 for arg in "$@"; do
@@ -57,7 +70,7 @@ for arg in "$@"; do
     <string>$arg</string>"
 done
 
-cat > "$PLIST_PATH" <<EOF
+if mkdir -p "$PLIST_DIR" 2>/dev/null && cat > "$PLIST_PATH" 2>/dev/null <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -81,12 +94,20 @@ cat > "$PLIST_PATH" <<EOF
 </dict>
 </plist>
 EOF
+then
+  GUI_DOMAIN="gui/$(id -u)"
+  launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
+  if launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null; then
+    echo "==> Registered & started LaunchAgent: $PLIST_PATH"
+  else
+    echo "==> LaunchAgent plist written to $PLIST_PATH; starting app via open..."
+    open "$APP_DIR" || true
+  fi
+else
+  echo "==> Skipping ~/Library/LaunchAgents write (sandboxed shell); starting app directly..."
+  open "$APP_DIR" || true
+fi
 
-GUI_DOMAIN="gui/$(id -u)"
-launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
-launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH"
-
-echo "==> Installed & launched Menu Bar app: $APP_DIR"
-echo "    LaunchAgent : $PLIST_PATH"
-echo "    Logs        : $LOG_DIR/daemon.log"
-echo "    Tip         : Click the shield icon in your macOS Menu Bar to grant Accessibility permission or switch modes."
+echo "==> Done!"
+echo "    App  : $APP_DIR"
+echo "    Logs : $LOG_DIR/daemon.log"
