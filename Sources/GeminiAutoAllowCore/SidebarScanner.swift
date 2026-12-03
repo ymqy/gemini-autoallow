@@ -48,7 +48,7 @@ private let staticSidebarChromeLabels: Set<String> = [
     "all", "in progress", "needs attention", "needs input", "ready", "more", "customize",
     "library", "gems", "images", "videos", "scheduled actions", "daily brief", "business",
     "students", "connected apps", "notifications", "mode toggle", "chat", "spark", "beta",
-    "pinned", "unread", "collapsed", "expanded",
+    "pinned", "unread", "collapsed", "expanded", "ask gemini", "what’s next?", "what's next?",
     "侧边栏", "隐藏侧边栏", "显示侧边栏", "关闭侧边栏", "发起新对话", "新对话", "新建对话", "搜索",
     "对话", "项目", "所有项目", "新建项目", "全部", "进行中", "需要注意", "需要处理的对话",
     "已就绪", "更多", "自定义", "资料库", "通知", "关联的应用", "已固定", "未读",
@@ -142,14 +142,15 @@ public struct SidebarScanner<Reader: AXTreeReading> {
     private let nodeBudget: Int
     private let maxDepth: Int
 
-    public init(reader: Reader, nodeBudget: Int = 550, maxDepth: Int = 18) {
+    public init(reader: Reader, nodeBudget: Int = 220, maxDepth: Int = 14) {
         self.reader = reader
         self.nodeBudget = nodeBudget
         self.maxDepth = maxDepth
     }
 
-    /// Front-first (left-to-right BFS) scan so the left Sidebar conversation list is
-    /// inspected immediately without spending node budget on deep chat messages.
+    /// Fast O(N) front-first BFS strictly over native SwiftUI sidebar controls.
+    /// Hard-skips `AXWebArea` and chat composer areas so it NEVER touches WKWebView DOM
+    /// or false-matches message text inside the active conversation transcript.
     public func scanSidebar(in window: Reader.Node) -> SidebarScanResult<Reader.Node> {
         let windowChatTitle = ConversationTitleMatcher.extractChatTitle(
             fromWindowTitle: reader.title(of: window)
@@ -168,18 +169,46 @@ public struct SidebarScanner<Reader: AXTreeReading> {
             budget -= 1
 
             let role = reader.role(of: node) ?? ""
-            if role == "AXMenuBar" || role == "AXMenu" || role == "AXToolbar" {
+            // Hard boundary: NEVER enter WKWebView (`AXWebArea`), menus, toolbars, or text inputs!
+            if role == "AXWebArea"
+                || role == "AXMenuBar"
+                || role == "AXMenu"
+                || role == "AXToolbar"
+                || role == "AXTextArea"
+                || role == "AXTextField"
+                || role == "AXScrollBar" {
                 continue
             }
 
-            if (role == "AXButton" || role == "AXRow" || role == "AXCell" || role == "AXGroup"),
-               reader.isEnabled(node),
-               let item = evaluateCandidateRow(node, windowChatTitle: windowChatTitle) {
-                let key = item.cleanTitle.lowercased()
-                if seenTitles.insert(key).inserted {
-                    allItems.append(item)
+            if role == "AXButton" || role == "AXRow" || role == "AXCell" {
+                if reader.isEnabled(node),
+                   let item = evaluateCandidateRow(node, role: role, windowChatTitle: windowChatTitle) {
+                    let key = item.cleanTitle.lowercased()
+                    if seenTitles.insert(key).inserted {
+                        allItems.append(item)
+                    }
+                    continue
                 }
-                continue
+            } else if role == "AXGroup" {
+                // Only evaluate AXGroup as a row if it carries an explicit accessibility label/value itself;
+                // unlabeled layout wrapper groups simply expand their children once in O(1)!
+                let dTitle = reader.title(of: node)
+                let dDesc = reader.description(of: node)
+                let dVal = reader.value(of: node)
+                if dTitle != nil || dDesc != nil || dVal != nil,
+                   reader.isEnabled(node),
+                   let item = evaluateCandidateRow(
+                       node,
+                       role: role,
+                       prefetched: (dTitle, dDesc, dVal),
+                       windowChatTitle: windowChatTitle
+                   ) {
+                    let key = item.cleanTitle.lowercased()
+                    if seenTitles.insert(key).inserted {
+                        allItems.append(item)
+                    }
+                    continue
+                }
             }
 
             guard depth < maxDepth else { continue }
@@ -211,16 +240,15 @@ public struct SidebarScanner<Reader: AXTreeReading> {
 
     private func evaluateCandidateRow(
         _ node: Reader.Node,
+        role: String,
+        prefetched: (String?, String?, String?)? = nil,
         windowChatTitle: String
     ) -> SidebarConversationItem<Reader.Node>? {
-        let role = reader.role(of: node) ?? ""
-        let directTitle = reader.title(of: node)
-        let directDesc = reader.description(of: node)
-        let directVal = reader.value(of: node)
+        let directTitle = prefetched?.0 ?? reader.title(of: node)
+        let directDesc = prefetched?.1 ?? reader.description(of: node)
+        let directVal = prefetched?.2 ?? reader.value(of: node)
         let directId = reader.identifier(of: node)
 
-        // If this node's own direct label is a static container/chrome label (like "Sidebar" or "Chats"),
-        // it is a container — return nil so BFS descends into its child rows!
         for direct in [directTitle, directDesc] {
             if let cleaned = direct.map(ConversationTitleMatcher.cleanSidebarTitle),
                !cleaned.isEmpty,
@@ -229,18 +257,13 @@ public struct SidebarScanner<Reader: AXTreeReading> {
             }
         }
 
-        let directKids = reader.children(of: node)
-        if role == "AXGroup" && directKids.count > 6 {
-            return nil
-        }
-
         var hasFlag = ConversationTitleMatcher.containsAttentionMarker(directVal)
             || ConversationTitleMatcher.containsAttentionMarker(directDesc)
             || ConversationTitleMatcher.containsAttentionMarker(directId)
 
         var selectedByPrefix = false
         for raw in [directTitle, directDesc, directVal].compactMap({ $0 }) {
-            if raw.hasPrefix("Selected: ") || raw.hasPrefix("已选择：") || raw.hasPrefix("已选择: ") {
+            if raw.hasPrefix("Selected: ") || raw.hasPrefix("已选择：", ) || raw.hasPrefix("已选择: ") {
                 selectedByPrefix = true
             }
         }
@@ -255,65 +278,76 @@ public struct SidebarScanner<Reader: AXTreeReading> {
         var pressNode = node
         var primaryChildButtons = 0
         var childRowsCount = 0
-        var childBudget = 16
 
-        func inspectShallow(_ current: Reader.Node, depth: Int) {
-            guard depth <= 2, childBudget > 0 else { return }
-            for child in reader.children(of: current) {
-                guard childBudget > 0 else { return }
-                childBudget -= 1
-
-                let cRole = reader.role(of: child) ?? ""
-                let cTitle = reader.title(of: child)
-                let cDesc = reader.description(of: child)
-                let cVal = reader.value(of: child)
-                let cId = reader.identifier(of: child)
-
-                if cRole == "AXRow" || cRole == "AXCell" || cRole == "AXOutline" || cRole == "AXTable" || cRole == "AXScrollArea" {
-                    childRowsCount += 1
-                }
-
-                if cRole == "AXButton", reader.isEnabled(child) {
-                    let lbl = reader.label(of: child) ?? ""
-                    let cleanLbl = ConversationTitleMatcher.cleanSidebarTitle(lbl)
-                    if !cleanLbl.isEmpty,
-                       !staticSidebarChromeLabels.contains(cleanLbl.lowercased()),
-                       !ConversationTitleMatcher.containsAttentionMarker(lbl) {
-                        if primaryChildButtons == 0 {
-                            pressNode = child
-                        }
-                        primaryChildButtons += 1
-                    }
-                }
-
-                if ConversationTitleMatcher.containsAttentionMarker(cVal)
-                    || ConversationTitleMatcher.containsAttentionMarker(cDesc)
-                    || ConversationTitleMatcher.containsAttentionMarker(cTitle)
-                    || ConversationTitleMatcher.containsAttentionMarker(cId) {
-                    hasFlag = true
-                }
-
-                for text in [cTitle, cVal, cDesc] {
-                    guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !trimmed.isEmpty else { continue }
-                    if !ConversationTitleMatcher.containsAttentionMarker(trimmed) {
-                        candidateTextFragments.append(trimmed)
-                    }
-                }
-
-                inspectShallow(child, depth: depth + 1)
-            }
+        // Fast Path: If this is already a leaf AXButton with both a title and known status/selection,
+        // only inspect direct children if we still need to check for a child `flag` AXImage icon!
+        let directKids = reader.children(of: node)
+        if role == "AXGroup" && directKids.count > 5 {
+            return nil
         }
 
-        inspectShallow(node, depth: 1)
+        if !directKids.isEmpty {
+            var childBudget = 10
+            func inspectDirectAndShallow(_ children: [Reader.Node], depth: Int) {
+                guard depth <= 2, childBudget > 0 else { return }
+                for child in children {
+                    guard childBudget > 0 else { return }
+                    childBudget -= 1
 
-        // Any node containing multiple conversation buttons or nested rows/tables/scrollAreas is a
-        // list/section container, NOT an individual row — return nil so BFS visits each child row!
+                    let cRole = reader.role(of: child) ?? ""
+                    if cRole == "AXWebArea" || cRole == "AXRow" || cRole == "AXCell" || cRole == "AXOutline" || cRole == "AXTable" || cRole == "AXScrollArea" {
+                        childRowsCount += 1
+                        continue
+                    }
+
+                    let cTitle = reader.title(of: child)
+                    let cDesc = reader.description(of: child)
+                    let cVal = reader.value(of: child)
+                    let cId = reader.identifier(of: child)
+
+                    if cRole == "AXButton", reader.isEnabled(child) {
+                        let lbl = (cTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap({ $0.isEmpty ? nil : $0 })
+                            ?? (cDesc?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap({ $0.isEmpty ? nil : $0 })
+                            ?? ""
+                        let cleanLbl = ConversationTitleMatcher.cleanSidebarTitle(lbl)
+                        if !cleanLbl.isEmpty,
+                           !staticSidebarChromeLabels.contains(cleanLbl.lowercased()),
+                           !ConversationTitleMatcher.containsAttentionMarker(lbl) {
+                            if primaryChildButtons == 0 {
+                                pressNode = child
+                            }
+                            primaryChildButtons += 1
+                        }
+                    }
+
+                    if ConversationTitleMatcher.containsAttentionMarker(cVal)
+                        || ConversationTitleMatcher.containsAttentionMarker(cDesc)
+                        || ConversationTitleMatcher.containsAttentionMarker(cTitle)
+                        || ConversationTitleMatcher.containsAttentionMarker(cId) {
+                        hasFlag = true
+                    }
+
+                    for text in [cTitle, cVal, cDesc] {
+                        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !trimmed.isEmpty else { continue }
+                        if !ConversationTitleMatcher.containsAttentionMarker(trimmed) {
+                            candidateTextFragments.append(trimmed)
+                        }
+                    }
+
+                    if depth < 2 && (cRole == "AXGroup" || cRole == "AXButton") {
+                        inspectDirectAndShallow(reader.children(of: child), depth: depth + 1)
+                    }
+                }
+            }
+            inspectDirectAndShallow(directKids, depth: 1)
+        }
+
         if childRowsCount > 0 || primaryChildButtons > 1 {
             return nil
         }
 
-        if role == "AXGroup" && primaryChildButtons == 0 && directTitle == nil && directDesc == nil {
+        if role == "AXGroup" && primaryChildButtons == 0 {
             return nil
         }
 
@@ -340,7 +374,7 @@ public struct SidebarScanner<Reader: AXTreeReading> {
             || selectedByPrefix
             || (!windowChatTitle.isEmpty && ConversationTitleMatcher.titlesMatch(cleanTitle, windowChatTitle))
 
-        guard hasFlag || isSelected || (!cleanTitle.contains("\n") && cleanTitle.count <= 90 && role != "AXGroup") else {
+        guard hasFlag || isSelected || (!cleanTitle.contains("\n") && cleanTitle.count <= 80 && role != "AXGroup") else {
             return nil
         }
 

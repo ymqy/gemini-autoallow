@@ -378,6 +378,42 @@ struct GeminiAutoAllowTests {
         #expect(!ConversationTitleMatcher.titlesMatch("SampleApp", "DeviceGateway"))
     }
 
+    @Test("SidebarScanner hard-skips AXWebArea so chat messages never false-match or stall")
+    func sidebarScannerSkipsWebAreaTranscript() {
+        let activeRow = MockNode(
+            id: 10,
+            role: "AXButton",
+            title: "Selected: 当前会话",
+            selected: true
+        )
+        let webFalsePositive = MockNode(
+            id: 20,
+            role: "AXButton",
+            title: "Implemented certificate fixes and released version 1.2.0 build.",
+            value: "Needs attention"
+        )
+        let webArea = MockNode(
+            id: 19,
+            role: "AXWebArea",
+            children: [webFalsePositive]
+        )
+        let window = MockNode(
+            id: 1,
+            role: "AXWindow",
+            title: "Gemini — 当前会话",
+            children: [
+                MockNode(id: 2, role: "AXGroup", desc: "Sidebar", children: [activeRow]),
+                MockNode(id: 3, role: "AXScrollArea", children: [webArea]),
+            ]
+        )
+
+        let scanner = SidebarScanner(reader: MockTreeReader())
+        let result = scanner.scanSidebar(in: window)
+        #expect(result.flaggedBackgroundConversations.isEmpty)
+        #expect(result.allConversations.count == 1)
+        #expect(result.selectedConversation?.cleanTitle == "当前会话")
+    }
+
     @Test("NotificationBannerWatcher matches Gemini Needs Input banners accurately")
     func notificationBannerMatching() {
         #expect(NotificationBannerWatcher.matchesGeminiNeedsInputBanner(

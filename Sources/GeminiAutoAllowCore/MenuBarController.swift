@@ -175,12 +175,12 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         button.toolTip = spec.accessibilityLabel
     }
 
-    // MARK: - Lazy Menu Construction (only runs when user opens menu)
+    // MARK: - Instant Menu Construction (0 AX IPC, 0 disk I/O on @MainActor)
 
     public func menuNeedsUpdate(_ menu: NSMenu) {
-        _ = engine.refreshTrustAndAttachment(promptTrust: false)
         engine.acknowledgeAlerts()
         populateMenu(menu, with: engine.snapshot)
+        engine.refreshTrustInBackground()
     }
 
     public func populateMenu(_ menu: NSMenu, with state: EngineSnapshot) {
@@ -373,7 +373,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
     }
 
     @objc private func handleScanNow() {
-        _ = engine.scanNow()
+        engine.scanNowInBackground()
     }
 
     @objc private func handleToggleCrossChat() {

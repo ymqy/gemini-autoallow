@@ -1,26 +1,30 @@
 import AppKit
 import ApplicationServices
+import Dispatch
 import Foundation
 
 /// Zero-polling observer on macOS Notification Center (`com.apple.notificationcenterui`).
-/// Detects Gemini's `"Task needs your input"` / `"Needs input: ..."` notification banners
-/// WITHOUT clicking the banner (avoiding focus theft or Space jumps), waking up the
-/// cross-conversation scanner immediately when a background task requests approval.
+/// Runs 100% off the main thread on `workQueue`, detecting Gemini's `"Task needs your input"`
+/// banners WITHOUT clicking them (avoiding focus theft or Space jumps).
 public final class NotificationBannerWatcher {
     private static let notificationCenterBundleID = "com.apple.notificationcenterui"
 
     private let logger: SyncLogger
+    private let workQueue: DispatchQueue
     private let onNeedsInputBanner: (String) -> Void
     private var monitor: AXProcessMonitor?
-    private let debouncer = DebounceScheduler(delayMilliseconds: 200)
+    private let debouncer: DebounceScheduler
     private var lastBannerFingerprint: String?
     private var lastBannerTime: Date = .distantPast
 
     public init(
         logger: SyncLogger,
+        workQueue: DispatchQueue = DispatchQueue(label: "io.local.gemini-autoallow.banner", qos: .utility),
         onNeedsInputBanner: @escaping (String) -> Void
     ) {
         self.logger = logger
+        self.workQueue = workQueue
+        self.debouncer = DebounceScheduler(delayMilliseconds: 200, queue: workQueue)
         self.onNeedsInputBanner = onNeedsInputBanner
     }
 
@@ -36,15 +40,17 @@ public final class NotificationBannerWatcher {
                 appName: "NotificationCenter",
                 enhanceAccessibility: false,
                 containerDepth: 2,
-                containerBudget: 40
+                containerBudget: 32,
+                messagingTimeoutSeconds: 0.5
             ),
             logger: logger,
+            workQueue: workQueue,
             onNotification: { [weak self] _, notification, _ in
                 guard let self else { return }
                 if notification == (kAXWindowCreatedNotification as String)
                     || notification == (kAXLayoutChangedNotification as String) {
                     self.debouncer.schedule { [weak self] in
-                        self?.inspectNotificationBanners()
+                        self?.inspectNotificationBannersOnWorkQueue()
                     }
                 }
             }
@@ -59,10 +65,12 @@ public final class NotificationBannerWatcher {
         monitor = nil
     }
 
-    private func inspectNotificationBanners() {
-        guard let roots = monitor?.activeAndOffSpaceScanRoots(), !roots.isEmpty else { return }
+    private func inspectNotificationBannersOnWorkQueue() {
+        guard let roots = monitor?.activeAndOffSpaceScanRoots(refreshWindows: true), !roots.isEmpty else {
+            return
+        }
         for root in roots {
-            let texts = collectBannerTexts(from: root, budget: 50)
+            let texts = collectBannerTexts(from: root, budget: 45)
             guard !texts.isEmpty else { continue }
             let joined = texts.joined(separator: " | ")
             if Self.matchesGeminiNeedsInputBanner(texts: texts) {

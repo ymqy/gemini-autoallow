@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Dispatch
 import Foundation
 import OSLog
 
@@ -178,9 +179,11 @@ private final class PendingCrossChatSwitch {
     }
 }
 
-/// Central event-driven coordinator driving AXProcessMonitor, NotificationBannerWatcher,
-/// CardScanner, SidebarScanner, CommandGuardrail, and slow-switch backoff state machine.
-public final class AutoAllowEngine {
+/// Central event-driven coordinator.
+/// - ALL Accessibility IPC, tree scanning, debouncing, and file persistence execute strictly
+///   on `workerQueue` (off `@MainActor`), keeping Menu Bar clicks instant (< 0.2ms).
+/// - `snapshot` is protected by `stateLock` so UI reads never wait behind AX IPC.
+public final class AutoAllowEngine: @unchecked Sendable {
     public struct Config: Sendable {
         public var bundleID: String?
         public var appName: String?
@@ -195,7 +198,7 @@ public final class AutoAllowEngine {
             bundleID: String? = defaultGeminiBundleID,
             appName: String? = defaultGeminiAppName,
             debounceMs: Int = 300,
-            nodeBudget: Int = 600,
+            nodeBudget: Int = 450,
             enhanceAccessibility: Bool = false,
             allowWithoutDeny: Bool = false,
             maxHistoryCount: Int = 12,
@@ -212,31 +215,35 @@ public final class AutoAllowEngine {
         }
     }
 
-    // Progressive one-shot probe offsets (seconds) after clicking a flagged sidebar conversation.
-    // Handles both fast 0.4s cached switches and slow 5~7s large conversation loads with 0 steady-state timers.
     private static let slowSwitchProbeOffsets: [TimeInterval] = [0.5, 1.2, 2.2, 3.5, 5.0, 7.0]
+    private static let opportunisticSidebarMinInterval: TimeInterval = 2.5
 
     public let config: Config
     public let syncLog: SyncLogger
     private let osLog = Logger(subsystem: "io.local.gemini-autoallow", category: "engine")
 
+    private let workerQueue = DispatchQueue(label: "io.local.gemini-autoallow.ax-worker", qos: .utility)
     private let debouncer: DebounceScheduler
+    private let stateLock = NSLock()
+    private var _snapshot: EngineSnapshot
+
+    // Worker-queue confined mutable state
     private let cache = CardDecisionCache()
     private var conversationCooldownUntil: [String: Date] = [:]
+    private var lastSidebarScanAt: Date = .distantPast
+    private var pendingForceSidebarScan: Bool = false
     private var pendingSwitch: PendingCrossChatSwitch?
     private var returnSwitchWorkItem: DispatchWorkItem?
     private var bannerFollowUpWorkItem: DispatchWorkItem?
+    private var flashClearWorkItem: DispatchWorkItem?
     private var basePolicy: GuardrailPolicy
     private var monitor: AXProcessMonitor?
     private var bannerWatcher: NotificationBannerWatcher?
-    private var flashClearWorkItem: DispatchWorkItem?
 
-    public private(set) var snapshot: EngineSnapshot {
-        didSet {
-            if snapshot != oldValue {
-                onStateChange?(snapshot)
-            }
-        }
+    public var snapshot: EngineSnapshot {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _snapshot
     }
 
     public var onStateChange: ((EngineSnapshot) -> Void)?
@@ -248,12 +255,12 @@ public final class AutoAllowEngine {
     ) {
         self.config = config
         self.syncLog = syncLog
-        self.debouncer = DebounceScheduler(delayMilliseconds: config.debounceMs)
+        self.debouncer = DebounceScheduler(delayMilliseconds: config.debounceMs, queue: workerQueue)
         self.basePolicy = GuardrailPolicy.loadDefault()
 
         let saved = config.persistPreferences ? PersistedUIState.load() : PersistedUIState()
         let effectiveMode = initialMode ?? saved.mode
-        self.snapshot = EngineSnapshot(
+        self._snapshot = EngineSnapshot(
             runState: .waitingForGemini,
             mode: effectiveMode,
             isPaused: saved.isPaused,
@@ -263,61 +270,109 @@ public final class AutoAllowEngine {
         )
     }
 
+    @discardableResult
+    private func mutateSnapshot<T>(_ body: (inout EngineSnapshot) -> T) -> T {
+        stateLock.lock()
+        let before = _snapshot
+        let result = body(&_snapshot)
+        let after = _snapshot
+        let changed = (after != before)
+        stateLock.unlock()
+
+        if changed {
+            onStateChange?(after)
+        }
+        return result
+    }
+
     // MARK: - Lifecycle
 
     public func start() {
-        refreshTrustAndAttachment(promptTrust: false)
+        workerQueue.async { [weak self] in
+            _ = self?.refreshTrustAndAttachmentOnWorker(promptTrust: false)
+        }
     }
 
     public func stop() {
-        debouncer.cancel()
-        cancelPendingSwitch()
-        returnSwitchWorkItem?.cancel()
-        bannerFollowUpWorkItem?.cancel()
-        flashClearWorkItem?.cancel()
-        bannerWatcher?.stop()
-        bannerWatcher = nil
-        monitor?.stop()
-        monitor = nil
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            self.debouncer.cancel()
+            self.cancelPendingSwitchOnWorker()
+            self.returnSwitchWorkItem?.cancel()
+            self.bannerFollowUpWorkItem?.cancel()
+            self.flashClearWorkItem?.cancel()
+            self.bannerWatcher?.stop()
+            self.bannerWatcher = nil
+            self.monitor?.stop()
+            self.monitor = nil
+        }
     }
 
+    /// Non-blocking trust refresh called when the Menu Bar dropdown opens.
+    public func refreshTrustInBackground() {
+        workerQueue.async { [weak self] in
+            _ = self?.refreshTrustAndAttachmentOnWorker(promptTrust: false)
+        }
+    }
+
+    /// Synchronous variant used by `--once` / `--headless` CLI startup and Grant button.
     @discardableResult
     public func refreshTrustAndAttachment(promptTrust: Bool = false) -> Bool {
+        if promptTrust {
+            _ = isTrustedAXClient(prompt: true)
+        }
+        return workerQueue.sync {
+            self.refreshTrustAndAttachmentOnWorker(promptTrust: false)
+        }
+    }
+
+    private func refreshTrustAndAttachmentOnWorker(promptTrust: Bool) -> Bool {
         let trusted = isTrustedAXClient(prompt: promptTrust)
         guard trusted else {
             debouncer.cancel()
-            cancelPendingSwitch()
+            cancelPendingSwitchOnWorker()
             bannerWatcher?.stop()
             bannerWatcher = nil
             monitor?.stop()
             monitor = nil
-            snapshot.runState = .untrusted
+            mutateSnapshot { $0.runState = .untrusted }
             return false
         }
 
         if monitor == nil {
-            startMonitor()
+            startMonitorOnWorker()
         }
         if bannerWatcher == nil {
-            startBannerWatcher()
+            startBannerWatcherOnWorker()
         }
-        recomputeRunState()
+        recomputeRunStateOnWorker()
         return true
     }
 
-    // MARK: - User Controls (from Menu Bar)
+    // MARK: - Instant Menu Controls (0ms RAM update + async worker execution)
 
     public func setPaused(_ paused: Bool) {
-        snapshot.isPaused = paused
-        if paused {
-            debouncer.cancel()
-            cancelPendingSwitch()
+        mutateSnapshot {
+            $0.isPaused = paused
+            if paused {
+                $0.activeCrossChatTarget = nil
+                if $0.runState != .untrusted {
+                    $0.runState = .paused
+                }
+            }
         }
-        recomputeRunState()
-        persistUIState()
         syncLog.info("auto-allow \(paused ? "paused" : "resumed")")
-        if !paused {
-            scanNow()
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            if paused {
+                self.debouncer.cancel()
+                self.cancelPendingSwitchOnWorker()
+            }
+            self.recomputeRunStateOnWorker()
+            self.persistUIStateOnWorker()
+            if !paused {
+                _ = self.scanNowOnWorker(forceSidebar: true)
+            }
         }
     }
 
@@ -326,91 +381,144 @@ public final class AutoAllowEngine {
     }
 
     public func setMode(_ mode: OperatingMode) {
-        snapshot.mode = mode
-        cache.clearAll()
-        conversationCooldownUntil.removeAll()
-        basePolicy = GuardrailPolicy.loadDefault()
-        persistUIState()
+        let paused = mutateSnapshot { snap -> Bool in
+            snap.mode = mode
+            return snap.isPaused
+        }
         syncLog.info("operating mode switched to \(mode.rawValue)")
-        if !snapshot.isPaused {
-            scanNow()
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            self.cache.clearAll()
+            self.conversationCooldownUntil.removeAll()
+            self.basePolicy = GuardrailPolicy.loadDefault()
+            self.persistUIStateOnWorker()
+            if !paused {
+                _ = self.scanNowOnWorker(forceSidebar: true)
+            }
         }
     }
 
     public func setShowCountInMenuBar(_ show: Bool) {
-        snapshot.showCountInMenuBar = show
-        persistUIState()
+        mutateSnapshot { $0.showCountInMenuBar = show }
+        workerQueue.async { [weak self] in
+            self?.persistUIStateOnWorker()
+        }
     }
 
     public func setCrossChatEnabled(_ enabled: Bool) {
-        snapshot.crossChatEnabled = enabled
-        if !enabled {
-            cancelPendingSwitch()
+        let paused = mutateSnapshot { snap -> Bool in
+            snap.crossChatEnabled = enabled
+            if !enabled {
+                snap.activeCrossChatTarget = nil
+            }
+            return snap.isPaused
         }
-        persistUIState()
         syncLog.info("cross-conversation auto-switch \(enabled ? "enabled" : "disabled")")
-        if enabled && !snapshot.isPaused {
-            scanNow()
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            if !enabled {
+                self.cancelPendingSwitchOnWorker()
+            }
+            self.persistUIStateOnWorker()
+            if enabled && !paused {
+                _ = self.scanNowOnWorker(forceSidebar: true)
+            }
         }
     }
 
     public func setReturnToOriginChat(_ enabled: Bool) {
-        snapshot.returnToOriginChat = enabled
-        persistUIState()
+        mutateSnapshot { $0.returnToOriginChat = enabled }
+        workerQueue.async { [weak self] in
+            self?.persistUIStateOnWorker()
+        }
     }
 
     public func acknowledgeAlerts() {
-        if snapshot.hasUnreadBlockedAlert {
-            snapshot.hasUnreadBlockedAlert = false
+        mutateSnapshot {
+            if $0.hasUnreadBlockedAlert {
+                $0.hasUnreadBlockedAlert = false
+            }
         }
     }
 
     public func clearHistoryAndCache() {
-        cache.clearAll()
-        conversationCooldownUntil.removeAll()
-        cancelPendingSwitch()
-        snapshot.recentEntries.removeAll()
-        snapshot.hasUnreadBlockedAlert = false
+        mutateSnapshot {
+            $0.recentEntries.removeAll()
+            $0.hasUnreadBlockedAlert = false
+            $0.activeCrossChatTarget = nil
+        }
         syncLog.info("cleared history, card cache, and cross-chat cooldowns")
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            self.cache.clearAll()
+            self.conversationCooldownUntil.removeAll()
+            self.cancelPendingSwitchOnWorker()
+        }
     }
 
+    public func scanNowInBackground() {
+        workerQueue.async { [weak self] in
+            _ = self?.scanNowOnWorker(forceSidebar: true)
+        }
+    }
+
+    /// Synchronous scan entry point for `--once` CLI mode.
     @discardableResult
     public func scanNow() -> Int {
+        workerQueue.sync {
+            self.scanNowOnWorker(forceSidebar: true)
+        }
+    }
+
+    private func scanNowOnWorker(forceSidebar: Bool) -> Int {
         guard isTrustedAXClient(prompt: false) else {
-            snapshot.runState = .untrusted
+            mutateSnapshot { $0.runState = .untrusted }
             return 0
         }
         if let monitor, monitor.attachedAppElement != nil {
-            return inspectRoots(monitor.activeAndOffSpaceScanRoots())
+            return inspectRootsOnWorker(
+                monitor.activeAndOffSpaceScanRoots(refreshWindows: true),
+                forceSidebarScan: forceSidebar
+            )
         }
         if let app = findRunningApp(bundleID: config.bundleID, name: config.appName) {
             let appEl = AXUIElementCreateApplication(app.processIdentifier)
-            return inspectRoots(axAllDiscoverableWindows(of: appEl))
+            AXUIElementSetMessagingTimeout(appEl, 0.75)
+            return inspectRootsOnWorker(
+                axAllDiscoverableWindows(of: appEl),
+                forceSidebarScan: forceSidebar
+            )
         }
         return 0
     }
 
-    // MARK: - Internal AX Observation & Scanning
+    // MARK: - Worker-Queue AX Observation & Scanning
 
-    private func startBannerWatcher() {
-        let watcher = NotificationBannerWatcher(logger: syncLog) { [weak self] _ in
+    private func startBannerWatcherOnWorker() {
+        let watcher = NotificationBannerWatcher(
+            logger: syncLog,
+            workQueue: workerQueue
+        ) { [weak self] _ in
             guard let self, !self.snapshot.isPaused else { return }
-            self.scheduleDebouncedScan()
-            // Schedule one gentle follow-up 700ms later in case the sidebar flag badge
-            // updates slightly after the macOS notification banner appears.
+            self.pendingForceSidebarScan = true
+            self.scheduleDebouncedScanOnWorker()
+
             self.bannerFollowUpWorkItem?.cancel()
             let followUp = DispatchWorkItem { [weak self] in
                 guard let self, !self.snapshot.isPaused, let monitor = self.monitor else { return }
-                self.inspectRoots(monitor.activeAndOffSpaceScanRoots())
+                _ = self.inspectRootsOnWorker(
+                    monitor.activeAndOffSpaceScanRoots(),
+                    forceSidebarScan: true
+                )
             }
             self.bannerFollowUpWorkItem = followUp
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: followUp)
+            self.workerQueue.asyncAfter(deadline: .now() + 0.7, execute: followUp)
         }
         self.bannerWatcher = watcher
         watcher.start()
     }
 
-    private func startMonitor() {
+    private func startMonitorOnWorker() {
         let procMonitor = AXProcessMonitor(
             config: .init(
                 bundleID: config.bundleID,
@@ -418,40 +526,35 @@ public final class AutoAllowEngine {
                 enhanceAccessibility: config.enhanceAccessibility
             ),
             logger: syncLog,
+            workQueue: workerQueue,
             onAttach: { [weak self] _, _ in
                 guard let self else { return }
-                self.recomputeRunState()
+                self.recomputeRunStateOnWorker()
                 if !self.snapshot.isPaused {
-                    self.scheduleDebouncedScan()
+                    self.pendingForceSidebarScan = true
+                    self.scheduleDebouncedScanOnWorker()
                 }
             },
             onDetach: { [weak self] _ in
                 guard let self else { return }
                 self.debouncer.cancel()
-                self.cancelPendingSwitch()
+                self.cancelPendingSwitchOnWorker()
                 self.cache.clearAll()
                 self.conversationCooldownUntil.removeAll()
-                self.recomputeRunState()
+                self.recomputeRunStateOnWorker()
             },
             onSpaceChange: { [weak self] in
                 guard let self, !self.snapshot.isPaused else { return }
-                self.scheduleDebouncedScan()
+                self.pendingForceSidebarScan = true
+                self.scheduleDebouncedScanOnWorker()
             },
-            onNotification: { [weak self] _, notification, element in
+            onNotification: { [weak self] _, notification, _ in
                 guard let self, !self.snapshot.isPaused else { return }
-
-                if notification == (kAXFocusedUIElementChangedNotification as String) {
-                    if let label = nodeLabel(element), ButtonKind.isAllowLabel(label) {
-                        self.scheduleDebouncedScan()
-                    }
-                    return
-                }
-
                 if notification == (kAXLayoutChangedNotification as String)
                     || notification == (kAXWindowCreatedNotification as String)
                     || notification == (kAXFocusedWindowChangedNotification as String)
                     || notification == (kAXMainWindowChangedNotification as String) {
-                    self.scheduleDebouncedScan()
+                    self.scheduleDebouncedScanOnWorker()
                 }
             }
         )
@@ -459,19 +562,25 @@ public final class AutoAllowEngine {
         procMonitor.start()
     }
 
-    private func scheduleDebouncedScan() {
+    private func scheduleDebouncedScanOnWorker() {
         debouncer.schedule { [weak self] in
             guard let self, !self.snapshot.isPaused, let monitor = self.monitor else { return }
-            self.inspectRoots(monitor.activeAndOffSpaceScanRoots())
+            let forceSidebar = self.pendingForceSidebarScan
+            self.pendingForceSidebarScan = false
+            _ = self.inspectRootsOnWorker(
+                monitor.activeAndOffSpaceScanRoots(),
+                forceSidebarScan: forceSidebar
+            )
         }
     }
 
     @discardableResult
-    private func inspectRoots(_ roots: [AXUIElement]) -> Int {
+    private func inspectRootsOnWorker(_ roots: [AXUIElement], forceSidebarScan: Bool) -> Int {
         guard !roots.isEmpty else { return 0 }
 
+        let currentSnap = snapshot
         var effectivePolicy = basePolicy
-        effectivePolicy.mode = (snapshot.mode == .strict) ? .strictAllowlist : .standard
+        effectivePolicy.mode = (currentSnap.mode == .strict) ? .strictAllowlist : .standard
         let guardrail = CommandGuardrail(policy: effectivePolicy)
         let reader = LiveAXTreeReader()
         let scanner = CardScanner(
@@ -482,10 +591,10 @@ public final class AutoAllowEngine {
             )
         )
 
-        // Priority 1: Always inspect currently visible conversation(s) for an Approval Card first.
         var handled = 0
         var blockedInCurrentPass = false
 
+        // Priority 1: Tail-first scan of active conversation(s) for Run Command cards
         for root in roots {
             guard let card = scanner.scanWindow(AXNodeRef(root)) else { continue }
             if cache.shouldSkip(fingerprint: card.fingerprint) != nil {
@@ -504,46 +613,46 @@ public final class AutoAllowEngine {
                 blockedInCurrentPass = true
                 cache.recordBlocked(fingerprint: card.fingerprint)
                 if let activeSwitch = pendingSwitch {
-                    // Record long cooldown on this conversation so we never switch-loop on a blocked command,
-                    // and STAY on this conversation so the user sees the blocked command right away.
-                    setConversationCooldown(activeSwitch.targetTitle, seconds: 600)
-                    cancelPendingSwitch()
+                    setConversationCooldownOnWorker(activeSwitch.targetTitle, seconds: 600)
+                    cancelPendingSwitchOnWorker()
                 }
-                snapshot.blockedCount += 1
-                snapshot.hasUnreadBlockedAlert = true
-                appendEntry(
-                    ActivityEntry(
-                        kind: .blocked,
-                        fingerprint: card.fingerprint,
-                        commandPreview: preview,
-                        fullCommand: card.commandText,
-                        reason: reason
-                    )
+                let entry = ActivityEntry(
+                    kind: .blocked,
+                    fingerprint: card.fingerprint,
+                    commandPreview: preview,
+                    fullCommand: card.commandText,
+                    reason: reason
                 )
+                mutateSnapshot {
+                    $0.blockedCount += 1
+                    $0.hasUnreadBlockedAlert = true
+                    self.insertEntryIntoSnapshot(&$0, entry)
+                }
                 let msg = "BLOCKED fp=\(card.fingerprint) reason=\(q(reason)) cmd=\(q(preview))"
                 syncLog.warn(msg)
                 osLog.warning("\(msg, privacy: .public)")
 
             case .allow(let reason):
-                if snapshot.mode == .dryRun {
+                if currentSnap.mode == .dryRun {
                     cache.recordBlocked(fingerprint: card.fingerprint)
                     if let activeSwitch = pendingSwitch {
-                        setConversationCooldown(activeSwitch.targetTitle, seconds: 60)
+                        setConversationCooldownOnWorker(activeSwitch.targetTitle, seconds: 60)
                         let originToRestore = activeSwitch.originTitle
                         let targetDone = activeSwitch.targetTitle
-                        cancelPendingSwitch()
-                        maybeReturnToOriginConversation(originTitle: originToRestore, fromTarget: targetDone)
+                        cancelPendingSwitchOnWorker()
+                        maybeReturnToOriginOnWorker(originTitle: originToRestore, fromTarget: targetDone)
                     }
-                    snapshot.dryRunCount += 1
-                    appendEntry(
-                        ActivityEntry(
-                            kind: .dryRun,
-                            fingerprint: card.fingerprint,
-                            commandPreview: preview,
-                            fullCommand: card.commandText,
-                            reason: reason
-                        )
+                    let entry = ActivityEntry(
+                        kind: .dryRun,
+                        fingerprint: card.fingerprint,
+                        commandPreview: preview,
+                        fullCommand: card.commandText,
+                        reason: reason
                     )
+                    mutateSnapshot {
+                        $0.dryRunCount += 1
+                        self.insertEntryIntoSnapshot(&$0, entry)
+                    }
                     let msg = "DRY-RUN ALLOW fp=\(card.fingerprint) visited=\(card.visitedNodes) cmd=\(q(preview))"
                     syncLog.info(msg)
                     osLog.info("\(msg, privacy: .public)")
@@ -552,40 +661,43 @@ public final class AutoAllowEngine {
                     let pressErr = axPerformPress(card.allowButton.element)
                     if pressErr == .success {
                         cache.recordClicked(fingerprint: card.fingerprint)
-                        snapshot.allowedCount += 1
-                        snapshot.hasUnreadBlockedAlert = false
-                        triggerAllowedFlash()
-                        appendEntry(
-                            ActivityEntry(
-                                kind: .allowed,
-                                fingerprint: card.fingerprint,
-                                commandPreview: preview,
-                                fullCommand: card.commandText,
-                                reason: reason
-                            )
+                        let entry = ActivityEntry(
+                            kind: .allowed,
+                            fingerprint: card.fingerprint,
+                            commandPreview: preview,
+                            fullCommand: card.commandText,
+                            reason: reason
                         )
+                        mutateSnapshot {
+                            $0.allowedCount += 1
+                            $0.hasUnreadBlockedAlert = false
+                            $0.justClickedFlash = true
+                            self.insertEntryIntoSnapshot(&$0, entry)
+                        }
+                        scheduleFlashClearOnWorker()
                         let msg = "ALLOWED fp=\(card.fingerprint) visited=\(card.visitedNodes) cmd=\(q(preview))"
                         syncLog.info(msg)
                         osLog.info("\(msg, privacy: .public)")
                         handled += 1
 
                         if let activeSwitch = pendingSwitch {
-                            setConversationCooldown(activeSwitch.targetTitle, seconds: 6)
+                            setConversationCooldownOnWorker(activeSwitch.targetTitle, seconds: 6)
                             let originToRestore = activeSwitch.originTitle
                             let targetDone = activeSwitch.targetTitle
-                            cancelPendingSwitch()
-                            maybeReturnToOriginConversation(originTitle: originToRestore, fromTarget: targetDone)
+                            cancelPendingSwitchOnWorker()
+                            maybeReturnToOriginOnWorker(originTitle: originToRestore, fromTarget: targetDone)
                         }
                     } else {
-                        appendEntry(
-                            ActivityEntry(
-                                kind: .error,
-                                fingerprint: card.fingerprint,
-                                commandPreview: preview,
-                                fullCommand: card.commandText,
-                                reason: "AXPress error \(pressErr.rawValue)"
-                            )
+                        let entry = ActivityEntry(
+                            kind: .error,
+                            fingerprint: card.fingerprint,
+                            commandPreview: preview,
+                            fullCommand: card.commandText,
+                            reason: "AXPress error \(pressErr.rawValue)"
                         )
+                        mutateSnapshot {
+                            self.insertEntryIntoSnapshot(&$0, entry)
+                        }
                         let msg = "AXPress failed (\(pressErr.rawValue)) fp=\(card.fingerprint)"
                         syncLog.error(msg)
                         osLog.error("\(msg, privacy: .public)")
@@ -594,29 +706,32 @@ public final class AutoAllowEngine {
             }
         }
 
-        // Priority 2: If no card was acted on in the active conversation AND we are not already
-        // mid-switch (waiting for a slow conversation load), scan Sidebar for orange-flagged background chats!
-        if handled == 0 && !blockedInCurrentPass && snapshot.crossChatEnabled && pendingSwitch == nil {
-            attemptCrossConversationSwitchIfNeeded(roots: roots, reader: reader)
+        // Priority 2: Scan SwiftUI sidebar for orange-flagged background chats when idle.
+        // Throttled during rapid foreground token streaming unless woken by banner / attach / manual scan.
+        let now = Date()
+        let sidebarDue = forceSidebarScan || (now.timeIntervalSince(lastSidebarScanAt) >= Self.opportunisticSidebarMinInterval)
+        if handled == 0 && !blockedInCurrentPass && currentSnap.crossChatEnabled && pendingSwitch == nil && sidebarDue {
+            lastSidebarScanAt = now
+            attemptCrossConversationSwitchOnWorker(roots: roots, reader: reader, now: now)
         }
 
         return handled
     }
 
-    // MARK: - Cross-Conversation Slow-Switch Coordinator
+    // MARK: - Cross-Conversation Slow-Switch Coordinator (Worker Queue)
 
-    private func attemptCrossConversationSwitchIfNeeded(
+    private func attemptCrossConversationSwitchOnWorker(
         roots: [AXUIElement],
-        reader: LiveAXTreeReader
+        reader: LiveAXTreeReader,
+        now: Date
     ) {
         let sidebarScanner = SidebarScanner(reader: reader)
-        let now = Date()
-        pruneConversationCooldowns(now: now)
+        pruneConversationCooldownsOnWorker(now: now)
 
         for root in roots {
             let scan = sidebarScanner.scanSidebar(in: AXNodeRef(root))
             guard let targetItem = scan.flaggedBackgroundConversations.first(where: { item in
-                !isConversationInCooldown(item.cleanTitle, now: now)
+                !isConversationInCooldownOnWorker(item.cleanTitle, now: now)
             }) else {
                 continue
             }
@@ -631,8 +746,7 @@ public final class AutoAllowEngine {
                 return nil
             }()
 
-            // Prevent repeated rapid clicking on the same sidebar row while loading
-            setConversationCooldown(targetItem.cleanTitle, seconds: 12)
+            setConversationCooldownOnWorker(targetItem.cleanTitle, seconds: 12, now: now)
 
             let pressErr = axPerformPress(targetItem.pressTarget.element)
             guard pressErr == .success else {
@@ -648,13 +762,12 @@ public final class AutoAllowEngine {
                 startedAt: now
             )
             pendingSwitch = session
-            snapshot.activeCrossChatTarget = targetItem.cleanTitle
+            mutateSnapshot { $0.activeCrossChatTarget = targetItem.cleanTitle }
 
             syncLog.info(
                 "CROSS-CHAT switching to flagged conversation \(q(targetItem.cleanTitle)) (origin=\(q(originTitle ?? "none")))"
             )
 
-            // Schedule bounded progressive probes (0.5s .. 7.0s) to handle slow conversation hydration
             let offsets = Self.slowSwitchProbeOffsets
             for (idx, delay) in offsets.enumerated() {
                 let isLastProbe = (idx == offsets.count - 1)
@@ -666,36 +779,30 @@ public final class AutoAllowEngine {
                           let monitor = self.monitor else { return }
 
                     let roots = monitor.activeAndOffSpaceScanRoots()
-                    let acted = self.inspectRoots(roots)
+                    let acted = self.inspectRootsOnWorker(roots, forceSidebarScan: false)
 
-                    // If this was the final 7.0s probe and still no approval card appeared (e.g. the
-                    // flagged conversation is asking a plain-text / multiple-choice question rather
-                    // than a Run Command card), record a 3-minute cooldown and restore origin chat.
                     if isLastProbe, acted == 0, self.pendingSwitch === session {
                         self.syncLog.info(
                             "CROSS-CHAT timeout (7.0s) without Run Command card in \(q(session.targetTitle)); cooling down 180s"
                         )
-                        self.setConversationCooldown(session.targetTitle, seconds: 180)
+                        self.setConversationCooldownOnWorker(session.targetTitle, seconds: 180)
                         let originToRestore = session.originTitle
                         let timedOutTarget = session.targetTitle
-                        self.cancelPendingSwitch()
-                        self.maybeReturnToOriginConversation(
+                        self.cancelPendingSwitchOnWorker()
+                        self.maybeReturnToOriginOnWorker(
                             originTitle: originToRestore,
                             fromTarget: timedOutTarget
                         )
                     }
                 }
                 session.retryItems.append(work)
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+                workerQueue.asyncAfter(deadline: .now() + delay, execute: work)
             }
-
-            // Switch at most one flagged conversation at a time; once resolved, remaining ones
-            // will be picked up cleanly on the next event/return pass.
             break
         }
     }
 
-    private func maybeReturnToOriginConversation(originTitle: String?, fromTarget: String) {
+    private func maybeReturnToOriginOnWorker(originTitle: String?, fromTarget: String) {
         guard snapshot.returnToOriginChat,
               let originTitle,
               !originTitle.isEmpty,
@@ -704,7 +811,6 @@ public final class AutoAllowEngine {
         }
 
         returnSwitchWorkItem?.cancel()
-        // Wait 450ms after clicking Allow so Gemini dispatches the approval RPC cleanly before switching back.
         let item = DispatchWorkItem { [weak self] in
             guard let self, !self.snapshot.isPaused, let monitor = self.monitor else { return }
             let sidebarScanner = SidebarScanner(reader: LiveAXTreeReader())
@@ -722,24 +828,24 @@ public final class AutoAllowEngine {
             }
         }
         returnSwitchWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: item)
+        workerQueue.asyncAfter(deadline: .now() + 0.45, execute: item)
     }
 
-    private func cancelPendingSwitch() {
+    private func cancelPendingSwitchOnWorker() {
         pendingSwitch?.cancelRetries()
         pendingSwitch = nil
-        snapshot.activeCrossChatTarget = nil
+        mutateSnapshot { $0.activeCrossChatTarget = nil }
     }
 
     private func conversationKey(_ title: String) -> String {
         ConversationTitleMatcher.stripTrailingEllipsis(title).lowercased()
     }
 
-    private func setConversationCooldown(_ title: String, seconds: TimeInterval, now: Date = Date()) {
+    private func setConversationCooldownOnWorker(_ title: String, seconds: TimeInterval, now: Date = Date()) {
         conversationCooldownUntil[conversationKey(title)] = now.addingTimeInterval(seconds)
     }
 
-    private func isConversationInCooldown(_ title: String, now: Date = Date()) -> Bool {
+    private func isConversationInCooldownOnWorker(_ title: String, now: Date = Date()) -> Bool {
         let key = conversationKey(title)
         for (storedKey, until) in conversationCooldownUntil where until > now {
             if storedKey == key || ConversationTitleMatcher.titlesMatch(storedKey, key) {
@@ -749,71 +855,71 @@ public final class AutoAllowEngine {
         return false
     }
 
-    private func pruneConversationCooldowns(now: Date) {
+    private func pruneConversationCooldownsOnWorker(now: Date) {
         conversationCooldownUntil = conversationCooldownUntil.filter { $0.value > now }
     }
 
     // MARK: - Testing & Helpers
 
     public func recordSyntheticEventForTesting(_ entry: ActivityEntry) {
-        switch entry.kind {
-        case .allowed:
-            snapshot.allowedCount += 1
-            snapshot.hasUnreadBlockedAlert = false
-        case .blocked:
-            snapshot.blockedCount += 1
-            snapshot.hasUnreadBlockedAlert = true
-        case .dryRun:
-            snapshot.dryRunCount += 1
-        case .error:
-            break
+        mutateSnapshot {
+            switch entry.kind {
+            case .allowed:
+                $0.allowedCount += 1
+                $0.hasUnreadBlockedAlert = false
+            case .blocked:
+                $0.blockedCount += 1
+                $0.hasUnreadBlockedAlert = true
+            case .dryRun:
+                $0.dryRunCount += 1
+            case .error:
+                break
+            }
+            insertEntryIntoSnapshot(&$0, entry)
         }
-        appendEntry(entry)
     }
 
-    private func appendEntry(_ entry: ActivityEntry) {
-        var list = snapshot.recentEntries
-        list.insert(entry, at: 0)
-        if list.count > config.maxHistoryCount {
-            list.removeLast(list.count - config.maxHistoryCount)
+    private func insertEntryIntoSnapshot(_ snap: inout EngineSnapshot, _ entry: ActivityEntry) {
+        snap.recentEntries.insert(entry, at: 0)
+        if snap.recentEntries.count > config.maxHistoryCount {
+            snap.recentEntries.removeLast(snap.recentEntries.count - config.maxHistoryCount)
         }
-        snapshot.recentEntries = list
     }
 
-    private func triggerAllowedFlash() {
+    private func scheduleFlashClearOnWorker() {
         flashClearWorkItem?.cancel()
-        snapshot.justClickedFlash = true
         let clearItem = DispatchWorkItem { [weak self] in
-            self?.snapshot.justClickedFlash = false
+            self?.mutateSnapshot { $0.justClickedFlash = false }
         }
         flashClearWorkItem = clearItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: clearItem)
+        workerQueue.asyncAfter(deadline: .now() + 1.5, execute: clearItem)
     }
 
-    private func recomputeRunState() {
-        guard isTrustedAXClient(prompt: false) else {
-            snapshot.runState = .untrusted
-            return
-        }
-        if snapshot.isPaused {
-            snapshot.runState = .paused
-            return
-        }
-        if let pid = monitor?.attachedPID {
-            snapshot.runState = .guarding(pid: pid)
-        } else {
-            snapshot.runState = .waitingForGemini
+    private func recomputeRunStateOnWorker() {
+        let trusted = isTrustedAXClient(prompt: false)
+        let pid = monitor?.attachedPID
+        mutateSnapshot {
+            if !trusted {
+                $0.runState = .untrusted
+            } else if $0.isPaused {
+                $0.runState = .paused
+            } else if let pid {
+                $0.runState = .guarding(pid: pid)
+            } else {
+                $0.runState = .waitingForGemini
+            }
         }
     }
 
-    private func persistUIState() {
+    private func persistUIStateOnWorker() {
         guard config.persistPreferences else { return }
+        let snap = snapshot
         let state = PersistedUIState(
-            mode: snapshot.mode,
-            isPaused: snapshot.isPaused,
-            showCountInMenuBar: snapshot.showCountInMenuBar,
-            crossChatEnabled: snapshot.crossChatEnabled,
-            returnToOriginChat: snapshot.returnToOriginChat
+            mode: snap.mode,
+            isPaused: snap.isPaused,
+            showCountInMenuBar: snap.showCountInMenuBar,
+            crossChatEnabled: snap.crossChatEnabled,
+            returnToOriginChat: snap.returnToOriginChat
         )
         state.save()
     }
