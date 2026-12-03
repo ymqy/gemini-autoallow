@@ -89,6 +89,24 @@ public func axBool(_ element: AXUIElement, _ attribute: String) -> Bool? {
     return nil
 }
 
+public func axFrame(_ element: AXUIElement) -> CGRect? {
+    guard let posObj = axCopy(element, kAXPositionAttribute as String),
+          let sizeObj = axCopy(element, kAXSizeAttribute as String),
+          CFGetTypeID(posObj) == AXValueGetTypeID(),
+          CFGetTypeID(sizeObj) == AXValueGetTypeID() else {
+        return nil
+    }
+    let posVal = unsafeBitCast(posObj, to: AXValue.self)
+    let sizeVal = unsafeBitCast(sizeObj, to: AXValue.self)
+    var pt = CGPoint.zero
+    var sz = CGSize.zero
+    guard AXValueGetValue(posVal, .cgPoint, &pt),
+          AXValueGetValue(sizeVal, .cgSize, &sz) else {
+        return nil
+    }
+    return CGRect(origin: pt, size: sz)
+}
+
 public func axChildren(_ element: AXUIElement) -> [AXUIElement] {
     guard let raw = axCopy(element, kAXChildrenAttribute as String) as? [AnyObject] else {
         return []

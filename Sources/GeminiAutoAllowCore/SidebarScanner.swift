@@ -1,4 +1,5 @@
 import ApplicationServices
+import CoreGraphics
 import Foundation
 
 public struct SidebarConversationItem<Node: Equatable> {
@@ -49,6 +50,7 @@ private let staticSidebarChromeLabels: Set<String> = [
     "library", "gems", "images", "videos", "scheduled actions", "daily brief", "business",
     "students", "connected apps", "notifications", "mode toggle", "chat", "spark", "beta",
     "pinned", "unread", "collapsed", "expanded", "ask gemini", "what’s next?", "what's next?",
+    "review risks",
     "侧边栏", "隐藏侧边栏", "显示侧边栏", "关闭侧边栏", "发起新对话", "新对话", "新建对话", "搜索",
     "对话", "项目", "所有项目", "新建项目", "全部", "进行中", "需要注意", "需要处理的对话",
     "已就绪", "更多", "自定义", "资料库", "通知", "关联的应用", "已固定", "未读",
@@ -71,7 +73,6 @@ private let exactFlagIconLabels: Set<String> = [
 ]
 
 public enum ConversationTitleMatcher {
-    /// Extracts `"Sample Engineering Mode"` from `"Gemini — Sample Engineering Mode"`.
     public static func extractChatTitle(fromWindowTitle rawWindowTitle: String?) -> String {
         guard let raw = rawWindowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return "" }
@@ -83,7 +84,6 @@ public enum ConversationTitleMatcher {
         return raw == "Gemini" ? "" : raw
     }
 
-    /// Strips selection/status prefixes & suffixes for clean comparison.
     public static func cleanSidebarTitle(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         for prefix in ["Selected: ", "已选择：", "已选择: "] {
@@ -112,7 +112,6 @@ public enum ConversationTitleMatcher {
         return s
     }
 
-    /// Handles sidebar truncation like `"Sample Engineering Mod…"` matching window title `"Sample Engineering Mode"`.
     public static func titlesMatch(_ sidebarTitle: String, _ otherTitle: String) -> Bool {
         let a = stripTrailingEllipsis(sidebarTitle).lowercased()
         let b = stripTrailingEllipsis(otherTitle).lowercased()
@@ -135,6 +134,14 @@ public enum ConversationTitleMatcher {
         }
         return false
     }
+
+    public static func isChatTranscriptBoilerplate(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.hasPrefix("i need to run a command")
+            || lower.contains("review the risks")
+            || lower.contains("review actions and info")
+            || lower.hasPrefix("run command")
+    }
 }
 
 public struct SidebarScanner<Reader: AXTreeReading> {
@@ -148,13 +155,15 @@ public struct SidebarScanner<Reader: AXTreeReading> {
         self.maxDepth = maxDepth
     }
 
-    /// Fast O(N) front-first BFS strictly over native SwiftUI sidebar controls.
-    /// Hard-skips `AXWebArea` and chat composer areas so it NEVER touches WKWebView DOM
-    /// or false-matches message text inside the active conversation transcript.
+    /// Fast O(N) front-first BFS strictly confined to the Left Sidebar region.
+    /// Uses both `AXSplitGroup` left-pane pruning and window-relative X/width geometry
+    /// so right-hand SwiftUI chat transcript cards (`Implemented certificate fixes...`,
+    /// `I need to run a command...`) are NEVER visited or false-matched as sidebar rows!
     public func scanSidebar(in window: Reader.Node) -> SidebarScanResult<Reader.Node> {
         let windowChatTitle = ConversationTitleMatcher.extractChatTitle(
             fromWindowTitle: reader.title(of: window)
         )
+        let windowFrame = reader.frame(of: window)
 
         var budget = nodeBudget
         var queue: [(Reader.Node, Int)] = [(window, 0)]
@@ -169,7 +178,6 @@ public struct SidebarScanner<Reader: AXTreeReading> {
             budget -= 1
 
             let role = reader.role(of: node) ?? ""
-            // Hard boundary: NEVER enter WKWebView (`AXWebArea`), menus, toolbars, or text inputs!
             if role == "AXWebArea"
                 || role == "AXMenuBar"
                 || role == "AXMenu"
@@ -180,8 +188,39 @@ public struct SidebarScanner<Reader: AXTreeReading> {
                 continue
             }
 
+            // Geometric pruning: if a container or control clearly starts in the right-hand
+            // chat detail pane (offset > 200pt from window left edge on a wide window), skip its entire subtree!
+            if depth > 0,
+               let winF = windowFrame, winF.width > 520,
+               let nodeF = reader.frame(of: node) {
+                let relX = nodeF.minX - winF.minX
+                if relX > 200 {
+                    continue
+                }
+            }
+
+            // For AXSplitGroup, only descend into the leftmost sidebar pane!
+            if role == "AXSplitGroup" {
+                let kids = reader.children(of: node)
+                if let winF = windowFrame, winF.width > 520 {
+                    for child in kids {
+                        if let cf = reader.frame(of: child) {
+                            if (cf.minX - winF.minX) <= 120 && cf.width <= 420 {
+                                queue.append((child, depth + 1))
+                            }
+                        } else {
+                            queue.append((child, depth + 1))
+                        }
+                    }
+                } else if let firstPane = kids.first {
+                    queue.append((firstPane, depth + 1))
+                }
+                continue
+            }
+
             if role == "AXButton" || role == "AXRow" || role == "AXCell" {
-                if reader.isEnabled(node),
+                if isWithinSidebarGeometry(node: node, windowFrame: windowFrame),
+                   reader.isEnabled(node),
                    let item = evaluateCandidateRow(node, role: role, windowChatTitle: windowChatTitle) {
                     let key = item.cleanTitle.lowercased()
                     if seenTitles.insert(key).inserted {
@@ -190,12 +229,11 @@ public struct SidebarScanner<Reader: AXTreeReading> {
                     continue
                 }
             } else if role == "AXGroup" {
-                // Only evaluate AXGroup as a row if it carries an explicit accessibility label/value itself;
-                // unlabeled layout wrapper groups simply expand their children once in O(1)!
                 let dTitle = reader.title(of: node)
                 let dDesc = reader.description(of: node)
                 let dVal = reader.value(of: node)
                 if dTitle != nil || dDesc != nil || dVal != nil,
+                   isWithinSidebarGeometry(node: node, windowFrame: windowFrame),
                    reader.isEnabled(node),
                    let item = evaluateCandidateRow(
                        node,
@@ -238,6 +276,15 @@ public struct SidebarScanner<Reader: AXTreeReading> {
         }
     }
 
+    private func isWithinSidebarGeometry(node: Reader.Node, windowFrame: CGRect?) -> Bool {
+        guard let winF = windowFrame, winF.width > 520,
+              let nodeF = reader.frame(of: node) else {
+            return true
+        }
+        let relX = nodeF.minX - winF.minX
+        return relX >= -8 && relX <= 160 && nodeF.width <= 400 && nodeF.height <= 96
+    }
+
     private func evaluateCandidateRow(
         _ node: Reader.Node,
         role: String,
@@ -263,7 +310,7 @@ public struct SidebarScanner<Reader: AXTreeReading> {
 
         var selectedByPrefix = false
         for raw in [directTitle, directDesc, directVal].compactMap({ $0 }) {
-            if raw.hasPrefix("Selected: ") || raw.hasPrefix("已选择：", ) || raw.hasPrefix("已选择: ") {
+            if raw.hasPrefix("Selected: ") || raw.hasPrefix("已选择：") || raw.hasPrefix("已选择: ") {
                 selectedByPrefix = true
             }
         }
@@ -279,8 +326,6 @@ public struct SidebarScanner<Reader: AXTreeReading> {
         var primaryChildButtons = 0
         var childRowsCount = 0
 
-        // Fast Path: If this is already a leaf AXButton with both a title and known status/selection,
-        // only inspect direct children if we still need to check for a child `flag` AXImage icon!
         let directKids = reader.children(of: node)
         if role == "AXGroup" && directKids.count > 5 {
             return nil
@@ -360,7 +405,8 @@ public struct SidebarScanner<Reader: AXTreeReading> {
 
         let cleanTitle = ConversationTitleMatcher.cleanSidebarTitle(primaryRaw)
         guard !cleanTitle.isEmpty,
-              !staticSidebarChromeLabels.contains(cleanTitle.lowercased()) else {
+              !staticSidebarChromeLabels.contains(cleanTitle.lowercased()),
+              !ConversationTitleMatcher.isChatTranscriptBoilerplate(cleanTitle) else {
             return nil
         }
         if cleanTitle.lowercased().hasPrefix("filter chats") || cleanTitle.hasPrefix("按任务状态筛选") {
@@ -374,7 +420,7 @@ public struct SidebarScanner<Reader: AXTreeReading> {
             || selectedByPrefix
             || (!windowChatTitle.isEmpty && ConversationTitleMatcher.titlesMatch(cleanTitle, windowChatTitle))
 
-        guard hasFlag || isSelected || (!cleanTitle.contains("\n") && cleanTitle.count <= 80 && role != "AXGroup") else {
+        guard (hasFlag || isSelected || role != "AXGroup") && !cleanTitle.contains("\n") && cleanTitle.count <= 90 else {
             return nil
         }
 

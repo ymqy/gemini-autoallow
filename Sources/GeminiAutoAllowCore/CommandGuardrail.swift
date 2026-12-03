@@ -138,34 +138,44 @@ public struct CommandGuardrail: Sendable {
         return .allow(reason: "passed high-risk blocklist")
     }
 
-    // MARK: - High-risk rules (quote-aware & read-only vs mutation aware)
+    // MARK: - High-risk rules (100% quote-aware, container-aware & read/write aware)
 
     private static func matchHighRisk(in raw: String, depth: Int = 0) -> String? {
         guard depth <= 3 else { return "deeply nested shell wrapper" }
 
-        // Pipeline-level checks across raw command text
-        let pipelineChecks: [(String, String)] = [
-            (#"(?:curl|wget)\b[^\n]*\|\s*(?:env\s+)?(?:ba|z|da|k)?sh\b"#, "remote script pipe to shell"),
-            (#"(?:curl|wget)\b[^\n]*\|\s*(?:env\s+)?python3?\b"#, "remote script pipe to python"),
-            (#"base64\s+(?:-d|-D|--decode)[^\n]*\|\s*(?:ba|z)?sh\b"#, "encoded payload piped to shell"),
+        // 1. Host sensitive credential directories (always block even if mounted/copied into containers).
+        if raw.range(
+            of: #"(?:~|\$HOME|/Users/[^/\s]+)/(?:\.ssh|\.aws|\.gnupg)\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return "sensitive credential directory access"
+        }
+
+        // 2. Top-level unquoted pipeline & command pattern checks (masks '...' and "..." string literals
+        // so container subcommands like `./simctl isp-exec '... curl ... | sh ...'` never false-trigger
+        // host pipeline rules, while host `curl "url" | sh` and `sh -c "curl | sh"` remain blocked!).
+        let unquotedPipelineChecks: [(String, String)] = [
+            (#"(?:curl|wget)\b[^|]*\|\s*(?:env\s+)?(?:ba|z|da|k)?sh\b"#, "remote script pipe to shell"),
+            (#"(?:curl|wget)\b[^|]*\|\s*(?:env\s+)?python3?\b"#, "remote script pipe to python"),
+            (#"base64\s+(?:-d|-D|--decode)[^|]*\|\s*(?:ba|z)?sh\b"#, "encoded payload piped to shell"),
             (#"\bgit\s+push\b[^\n]*(?:\s-f\b|\s--force\b|\s--force-with-lease\b)"#, "force git push"),
             (#"\bgit\s+reset\s+--hard\b"#, "destructive git reset --hard"),
             (#"\bgit\s+clean\b[^\n]*-[a-zA-Z]*f"#, "destructive git clean"),
             (#"\bdd\s+if="#, "raw block device write (dd)"),
             (#"\bmkfs\b"#, "filesystem format (mkfs)"),
             (#"\bchmod\b[^\n]*\b777\b"#, "world-writable chmod 777"),
-            (#"(?:~|\$HOME|/Users/[^/\s]+)/(?:\.ssh|\.aws|\.gnupg)\b"#, "sensitive credential directory access"),
         ]
 
-        for (pattern, label) in pipelineChecks {
-            if raw.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
-                return label
+        for statement in splitTopLevelStatements(raw) {
+            let masked = maskQuotedLiterals(statement)
+            for (pattern, label) in unquotedPipelineChecks {
+                if masked.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                    return label
+                }
             }
         }
 
-        // Segment-level checks (quote-aware: does not false-match quoted container commands like
-        // `./simctl exec 'ls -la /etc/init.d/*'` or `git commit -m "fix launchctl"`, while still
-        // unwrapping host `sh -c` / `bash -lc` / `zsh -c` / `eval` wrappers!)
+        // 3. Segment-level checks + recursive host shell unwrapping (`sh -c`, `bash -lc`, `zsh -c`, `eval`).
         for segment in splitShellSegments(raw) {
             if let privReason = inspectPrivilegedBinary(segment) {
                 return privReason
@@ -187,6 +197,103 @@ public struct CommandGuardrail: Sendable {
         }
 
         return nil
+    }
+
+    private static func splitTopLevelStatements(_ text: String) -> [String] {
+        var results: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        let chars = Array(text)
+        var i = 0
+
+        while i < chars.count {
+            let ch = chars[i]
+            if escaped {
+                current.append(ch)
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == "\\" && !inSingle {
+                escaped = true
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if !inSingle && !inDouble {
+                if ch == ";" || ch == "\n" {
+                    let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { results.append(trimmed) }
+                    current = ""
+                    i += 1
+                    continue
+                }
+                if (ch == "&" || ch == "|"), i + 1 < chars.count, chars[i + 1] == ch {
+                    let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { results.append(trimmed) }
+                    current = ""
+                    i += 2
+                    continue
+                }
+            }
+            current.append(ch)
+            i += 1
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { results.append(tail) }
+        return results
+    }
+
+    private static func maskQuotedLiterals(_ statement: String) -> String {
+        var out = ""
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+
+        for ch in statement {
+            if escaped {
+                escaped = false
+                if !inSingle && !inDouble {
+                    out.append(ch)
+                }
+                continue
+            }
+            if ch == "\\" && !inSingle {
+                escaped = true
+                if !inDouble {
+                    out.append(ch)
+                }
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                out.append("'")
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                out.append("\"")
+                continue
+            }
+            if !inSingle && !inDouble {
+                out.append(ch)
+            }
+        }
+        return out
     }
 
     /// Blocks `sudo`, `csrutil`, `diskutil`, `launchctl`, etc. when invoked as an unquoted command

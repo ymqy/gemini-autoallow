@@ -1,4 +1,5 @@
 import ApplicationServices
+import CoreGraphics
 import CryptoKit
 import Foundation
 
@@ -14,6 +15,7 @@ public protocol AXTreeReading {
     func identifier(of node: Node) -> String?
     func isEnabled(_ node: Node) -> Bool
     func isSelected(_ node: Node) -> Bool
+    func frame(of node: Node) -> CGRect?
     func parent(of node: Node) -> Node?
     func children(of node: Node) -> [Node]
 }
@@ -21,6 +23,7 @@ public protocol AXTreeReading {
 public extension AXTreeReading {
     func identifier(of node: Node) -> String? { nil }
     func isSelected(_ node: Node) -> Bool { false }
+    func frame(of node: Node) -> CGRect? { nil }
 
     func label(of node: Node) -> String? {
         if let t = title(of: node)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
@@ -68,6 +71,10 @@ public struct LiveAXTreeReader: AXTreeReading {
 
     public func isSelected(_ node: AXNodeRef) -> Bool {
         axBool(node.element, kAXSelectedAttribute as String) ?? false
+    }
+
+    public func frame(of node: AXNodeRef) -> CGRect? {
+        axFrame(node.element)
     }
 
     public func parent(of node: AXNodeRef) -> AXNodeRef? {
