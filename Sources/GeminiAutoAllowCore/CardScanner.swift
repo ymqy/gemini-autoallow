@@ -11,12 +11,17 @@ public protocol AXTreeReading {
     func title(of node: Node) -> String?
     func description(of node: Node) -> String?
     func value(of node: Node) -> String?
+    func identifier(of node: Node) -> String?
     func isEnabled(_ node: Node) -> Bool
+    func isSelected(_ node: Node) -> Bool
     func parent(of node: Node) -> Node?
     func children(of node: Node) -> [Node]
 }
 
 public extension AXTreeReading {
+    func identifier(of node: Node) -> String? { nil }
+    func isSelected(_ node: Node) -> Bool { false }
+
     func label(of node: Node) -> String? {
         if let t = title(of: node)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
             return t
@@ -53,8 +58,16 @@ public struct LiveAXTreeReader: AXTreeReading {
         axString(node.element, kAXValueAttribute as String)
     }
 
+    public func identifier(of node: AXNodeRef) -> String? {
+        axString(node.element, kAXIdentifierAttribute as String)
+    }
+
     public func isEnabled(_ node: AXNodeRef) -> Bool {
         axBool(node.element, kAXEnabledAttribute as String) ?? true
+    }
+
+    public func isSelected(_ node: AXNodeRef) -> Bool {
+        axBool(node.element, kAXSelectedAttribute as String) ?? false
     }
 
     public func parent(of node: AXNodeRef) -> AXNodeRef? {
@@ -126,8 +139,6 @@ public enum ButtonKind {
             || matchesActionPrefix(raw, englishWord: "cancel", localizedExact: [])
     }
 
-    /// Word-boundary check so `"Allow"` and `"Allow, keyboard shortcut Command Return"`
-    /// match, while `"Allowed folders"` or `"Allowlist"` do NOT match.
     private static func matchesActionPrefix(
         _ raw: String,
         englishWord: String,
@@ -174,8 +185,6 @@ public struct CardScanner<Reader: AXTreeReading> {
         self.config = config
     }
 
-    /// Tail-first bounded DFS: inspects newest/bottom conversation nodes first so
-    /// newly appended Run Command confirmation cards are found in O(tail) reads.
     public func scanWindow(_ window: Reader.Node) -> ApprovalCardCandidate<Reader.Node>? {
         let windowTitle = reader.title(of: window) ?? ""
         var remainingBudget = config.nodeBudget
@@ -218,7 +227,6 @@ public struct CardScanner<Reader: AXTreeReading> {
 
             guard depth < config.maxDepth else { continue }
             let kids = reader.children(of: node)
-            // Push in forward order so popLast() visits the last/newest child first.
             for child in kids {
                 stack.append((child, depth + 1))
             }
@@ -227,9 +235,6 @@ public struct CardScanner<Reader: AXTreeReading> {
         return nil
     }
 
-    /// Walks up 1..4 ancestor containers around the Allow button to locate the
-    /// enclosing card root, verifying a sibling/cousin Deny button and collecting
-    /// command/card text fragments.
     private func inspectCardContext(around allowButton: Reader.Node) -> (hasDeny: Bool, texts: [String]) {
         var cardRoot = allowButton
         var current = allowButton

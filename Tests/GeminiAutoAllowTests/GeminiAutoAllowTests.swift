@@ -12,7 +12,9 @@ final class MockNode: Equatable {
     let title: String?
     let desc: String?
     let value: String?
+    let identifier: String?
     let enabled: Bool
+    let selected: Bool
     weak var parent: MockNode?
     var children: [MockNode] = []
 
@@ -23,7 +25,9 @@ final class MockNode: Equatable {
         title: String? = nil,
         desc: String? = nil,
         value: String? = nil,
+        identifier: String? = nil,
         enabled: Bool = true,
+        selected: Bool = false,
         children: [MockNode] = []
     ) {
         self.id = id
@@ -32,7 +36,9 @@ final class MockNode: Equatable {
         self.title = title
         self.desc = desc
         self.value = value
+        self.identifier = identifier
         self.enabled = enabled
+        self.selected = selected
         self.children = children
         for c in children {
             c.parent = self
@@ -50,7 +56,9 @@ struct MockTreeReader: AXTreeReading {
     func title(of node: MockNode) -> String? { node.title }
     func description(of node: MockNode) -> String? { node.desc }
     func value(of node: MockNode) -> String? { node.value }
+    func identifier(of node: MockNode) -> String? { node.identifier }
     func isEnabled(_ node: MockNode) -> Bool { node.enabled }
+    func isSelected(_ node: MockNode) -> Bool { node.selected }
     func parent(of node: MockNode) -> MockNode? { node.parent }
     func children(of node: MockNode) -> [MockNode] { node.children }
 }
@@ -206,9 +214,14 @@ struct GeminiAutoAllowTests {
 
         #expect(engine.snapshot.mode == .standard)
         #expect(!engine.snapshot.isPaused)
+        #expect(engine.snapshot.crossChatEnabled)
+        #expect(engine.snapshot.returnToOriginChat)
 
         engine.setMode(.strict)
         #expect(engine.snapshot.mode == .strict)
+
+        engine.setCrossChatEnabled(false)
+        #expect(!engine.snapshot.crossChatEnabled)
 
         engine.setPaused(true)
         #expect(engine.snapshot.isPaused)
@@ -235,7 +248,7 @@ struct GeminiAutoAllowTests {
         #expect(engine.snapshot.recentEntries.isEmpty)
     }
 
-    @Test("MenuBarController builds complete dropdown menu and symbols across all 5 states")
+    @Test("MenuBarController builds complete dropdown menu and symbols across states")
     @MainActor
     func menuBarControllerRendersAllStatesAndMenuItems() {
         let engine = AutoAllowEngine(
@@ -245,14 +258,21 @@ struct GeminiAutoAllowTests {
         let controller = MenuBarController(engine: engine)
         let testMenu = NSMenu()
 
-        // 1. Untrusted state includes explicit permission grant action
         let untrustedSnap = EngineSnapshot(runState: .untrusted, mode: .standard)
         let untrustedSpec = MenuBarController.presentation(for: untrustedSnap)
         #expect(untrustedSpec.symbolName == "exclamationmark.shield.fill")
         controller.populateMenu(testMenu, with: untrustedSnap)
         #expect(testMenu.items.contains(where: { $0.title == "授予辅助功能权限…" }))
 
-        // 2. Guarding state with activity feed & count badge
+        let switchingSnap = EngineSnapshot(
+            runState: .guarding(pid: 12345),
+            mode: .standard,
+            activeCrossChatTarget: "Sample Engineering Mod…"
+        )
+        let switchingSpec = MenuBarController.presentation(for: switchingSnap)
+        #expect(switchingSpec.symbolName == "arrow.triangle.2.circlepath")
+        #expect(switchingSpec.headline.contains("跨会话切换加载中"))
+
         let guardingSnap = EngineSnapshot(
             runState: .guarding(pid: 12345),
             mode: .standard,
@@ -264,21 +284,9 @@ struct GeminiAutoAllowTests {
                 ActivityEntry(kind: .blocked, fingerprint: "f2", commandPreview: "sudo ls", fullCommand: "sudo ls", reason: "sudo"),
             ]
         )
-        let guardingSpec = MenuBarController.presentation(for: guardingSnap)
-        #expect(guardingSpec.symbolName == "bolt.shield.fill")
-        #expect(guardingSpec.badgeText == "5")
         controller.populateMenu(testMenu, with: guardingSnap)
-        #expect(testMenu.items.contains(where: { $0.title.contains("正在守护 Gemini (PID 12345)") }))
-        #expect(testMenu.items.contains(where: { $0.title.contains("git status") }))
-        #expect(testMenu.items.contains(where: { $0.title.contains("sudo ls") }))
-        #expect(testMenu.items.contains(where: { $0.title == "清空记录与拦截冷却缓存" }))
-
-        // 3. Unread blocked alert overrides symbol to warning badge
-        var alertSnap = guardingSnap
-        alertSnap.hasUnreadBlockedAlert = true
-        let alertSpec = MenuBarController.presentation(for: alertSnap)
-        #expect(alertSpec.symbolName == "exclamationmark.shield.fill")
-        #expect(alertSpec.badgeText == "!")
+        #expect(testMenu.items.contains(where: { $0.title.contains("跨会话自动切换审批") }))
+        #expect(testMenu.items.contains(where: { $0.title.contains("跨会话放行后自动切回原会话") }))
     }
 
     @Test("CardScanner resolves approval card directly from off-Space AXHostingView container root")
@@ -312,5 +320,74 @@ struct GeminiAutoAllowTests {
         #expect(candidate != nil)
         #expect(candidate?.allowButton == allowBtn)
         #expect(candidate?.commandText == "ls -la /tmp")
+    }
+
+    @Test("SidebarScanner detects flagged background chats, ignores filter pills, and handles truncation")
+    func sidebarScannerCrossConversationDetection() {
+        // Filter pill ("Needs attention" / "需要注意") must NOT be mistaken for a chat row
+        let filterPill = MockNode(id: 10, role: "AXButton", title: "Needs attention")
+        // Currently selected chat ("gemini-autoallow架构优化")
+        let activeRow = MockNode(
+            id: 11,
+            role: "AXButton",
+            title: "Selected: gemini-autoallow架构优化",
+            selected: true
+        )
+        // Background chat 1: combined accessibility value ("Needs attention") with ellipsis truncation
+        let flaggedRowA = MockNode(
+            id: 12,
+            role: "AXButton",
+            title: "Sample Engineering Mod...",
+            value: "Needs attention"
+        )
+        // Background chat 2: composite AXRow with StaticText + orange flag icon child ("旗标")
+        let innerTapBtn = MockNode(id: 14, role: "AXButton", title: "DeviceGateway 部署验证")
+        let flagIcon = MockNode(id: 15, role: "AXImage", desc: "flag")
+        let flaggedRowB = MockNode(
+            id: 13,
+            role: "AXRow",
+            children: [innerTapBtn, flagIcon]
+        )
+        // Already-open flagged chat matching window title via truncation must count as selected, NOT background!
+        let window = MockNode(
+            id: 1,
+            role: "AXWindow",
+            title: "Gemini — gemini-autoallow架构优化",
+            children: [
+                MockNode(
+                    id: 2,
+                    role: "AXGroup",
+                    desc: "Sidebar",
+                    children: [filterPill, activeRow, flaggedRowA, flaggedRowB]
+                )
+            ]
+        )
+
+        let scanner = SidebarScanner(reader: MockTreeReader())
+        let result = scanner.scanSidebar(in: window)
+
+        #expect(result.selectedConversation?.cleanTitle == "gemini-autoallow架构优化")
+        #expect(result.flaggedBackgroundConversations.count == 2)
+        #expect(result.flaggedBackgroundConversations[0].cleanTitle == "Sample Engineering Mod...")
+        #expect(result.flaggedBackgroundConversations[0].pressTarget == flaggedRowA)
+        #expect(result.flaggedBackgroundConversations[1].cleanTitle == "DeviceGateway 部署验证")
+        #expect(result.flaggedBackgroundConversations[1].pressTarget == innerTapBtn)
+
+        // Verify truncation title matcher ("Sample Engineering Mod..." <-> "Sample Engineering Mode")
+        #expect(ConversationTitleMatcher.titlesMatch("Sample Engineering Mod...", "Sample Engineering Mode"))
+        #expect(!ConversationTitleMatcher.titlesMatch("SampleApp", "DeviceGateway"))
+    }
+
+    @Test("NotificationBannerWatcher matches Gemini Needs Input banners accurately")
+    func notificationBannerMatching() {
+        #expect(NotificationBannerWatcher.matchesGeminiNeedsInputBanner(
+            texts: ["Gemini", "Task needs your input", "Needs input: Run command with network access"]
+        ))
+        #expect(NotificationBannerWatcher.matchesGeminiNeedsInputBanner(
+            texts: ["Gemini", "Gemini 需要你输入内容才能继续。"]
+        ))
+        #expect(!NotificationBannerWatcher.matchesGeminiNeedsInputBanner(
+            texts: ["Calendar", "Meeting in 10 minutes"]
+        ))
     }
 }

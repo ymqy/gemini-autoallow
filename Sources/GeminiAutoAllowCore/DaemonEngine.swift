@@ -69,6 +69,9 @@ public struct EngineSnapshot: Equatable, Sendable {
     public var mode: OperatingMode
     public var isPaused: Bool
     public var showCountInMenuBar: Bool
+    public var crossChatEnabled: Bool
+    public var returnToOriginChat: Bool
+    public var activeCrossChatTarget: String?
     public var allowedCount: Int
     public var blockedCount: Int
     public var dryRunCount: Int
@@ -81,6 +84,9 @@ public struct EngineSnapshot: Equatable, Sendable {
         mode: OperatingMode = .standard,
         isPaused: Bool = false,
         showCountInMenuBar: Bool = false,
+        crossChatEnabled: Bool = true,
+        returnToOriginChat: Bool = true,
+        activeCrossChatTarget: String? = nil,
         allowedCount: Int = 0,
         blockedCount: Int = 0,
         dryRunCount: Int = 0,
@@ -92,6 +98,9 @@ public struct EngineSnapshot: Equatable, Sendable {
         self.mode = mode
         self.isPaused = isPaused
         self.showCountInMenuBar = showCountInMenuBar
+        self.crossChatEnabled = crossChatEnabled
+        self.returnToOriginChat = returnToOriginChat
+        self.activeCrossChatTarget = activeCrossChatTarget
         self.allowedCount = allowedCount
         self.blockedCount = blockedCount
         self.dryRunCount = dryRunCount
@@ -106,15 +115,21 @@ public struct PersistedUIState: Codable, Sendable {
     public var mode: OperatingMode
     public var isPaused: Bool
     public var showCountInMenuBar: Bool
+    public var crossChatEnabled: Bool?
+    public var returnToOriginChat: Bool?
 
     public init(
         mode: OperatingMode = .standard,
         isPaused: Bool = false,
-        showCountInMenuBar: Bool = false
+        showCountInMenuBar: Bool = false,
+        crossChatEnabled: Bool? = true,
+        returnToOriginChat: Bool? = true
     ) {
         self.mode = mode
         self.isPaused = isPaused
         self.showCountInMenuBar = showCountInMenuBar
+        self.crossChatEnabled = crossChatEnabled
+        self.returnToOriginChat = returnToOriginChat
     }
 
     public static var fileURL: URL {
@@ -141,8 +156,30 @@ public struct PersistedUIState: Codable, Sendable {
     }
 }
 
-/// Central event-driven coordinator driving AXProcessMonitor, CardScanner, CommandGuardrail,
-/// and publishing zero-polling state updates to the Menu Bar UI (or headless runner).
+/// Tracks an in-flight switch to a flagged background conversation while waiting for
+/// Gemini's slow conversation DOM/SwiftUI hydration (up to ~7 seconds).
+private final class PendingCrossChatSwitch {
+    let targetTitle: String
+    let originTitle: String?
+    let startedAt: Date
+    var retryItems: [DispatchWorkItem] = []
+
+    init(targetTitle: String, originTitle: String?, startedAt: Date = Date()) {
+        self.targetTitle = targetTitle
+        self.originTitle = originTitle
+        self.startedAt = startedAt
+    }
+
+    func cancelRetries() {
+        for item in retryItems {
+            item.cancel()
+        }
+        retryItems.removeAll()
+    }
+}
+
+/// Central event-driven coordinator driving AXProcessMonitor, NotificationBannerWatcher,
+/// CardScanner, SidebarScanner, CommandGuardrail, and slow-switch backoff state machine.
 public final class AutoAllowEngine {
     public struct Config: Sendable {
         public var bundleID: String?
@@ -175,14 +212,23 @@ public final class AutoAllowEngine {
         }
     }
 
+    // Progressive one-shot probe offsets (seconds) after clicking a flagged sidebar conversation.
+    // Handles both fast 0.4s cached switches and slow 5~7s large conversation loads with 0 steady-state timers.
+    private static let slowSwitchProbeOffsets: [TimeInterval] = [0.5, 1.2, 2.2, 3.5, 5.0, 7.0]
+
     public let config: Config
     public let syncLog: SyncLogger
     private let osLog = Logger(subsystem: "io.local.gemini-autoallow", category: "engine")
 
     private let debouncer: DebounceScheduler
     private let cache = CardDecisionCache()
+    private var conversationCooldownUntil: [String: Date] = [:]
+    private var pendingSwitch: PendingCrossChatSwitch?
+    private var returnSwitchWorkItem: DispatchWorkItem?
+    private var bannerFollowUpWorkItem: DispatchWorkItem?
     private var basePolicy: GuardrailPolicy
     private var monitor: AXProcessMonitor?
+    private var bannerWatcher: NotificationBannerWatcher?
     private var flashClearWorkItem: DispatchWorkItem?
 
     public private(set) var snapshot: EngineSnapshot {
@@ -211,7 +257,9 @@ public final class AutoAllowEngine {
             runState: .waitingForGemini,
             mode: effectiveMode,
             isPaused: saved.isPaused,
-            showCountInMenuBar: saved.showCountInMenuBar
+            showCountInMenuBar: saved.showCountInMenuBar,
+            crossChatEnabled: saved.crossChatEnabled ?? true,
+            returnToOriginChat: saved.returnToOriginChat ?? true
         )
     }
 
@@ -223,7 +271,12 @@ public final class AutoAllowEngine {
 
     public func stop() {
         debouncer.cancel()
+        cancelPendingSwitch()
+        returnSwitchWorkItem?.cancel()
+        bannerFollowUpWorkItem?.cancel()
         flashClearWorkItem?.cancel()
+        bannerWatcher?.stop()
+        bannerWatcher = nil
         monitor?.stop()
         monitor = nil
     }
@@ -233,6 +286,9 @@ public final class AutoAllowEngine {
         let trusted = isTrustedAXClient(prompt: promptTrust)
         guard trusted else {
             debouncer.cancel()
+            cancelPendingSwitch()
+            bannerWatcher?.stop()
+            bannerWatcher = nil
             monitor?.stop()
             monitor = nil
             snapshot.runState = .untrusted
@@ -241,6 +297,9 @@ public final class AutoAllowEngine {
 
         if monitor == nil {
             startMonitor()
+        }
+        if bannerWatcher == nil {
+            startBannerWatcher()
         }
         recomputeRunState()
         return true
@@ -252,6 +311,7 @@ public final class AutoAllowEngine {
         snapshot.isPaused = paused
         if paused {
             debouncer.cancel()
+            cancelPendingSwitch()
         }
         recomputeRunState()
         persistUIState()
@@ -268,6 +328,7 @@ public final class AutoAllowEngine {
     public func setMode(_ mode: OperatingMode) {
         snapshot.mode = mode
         cache.clearAll()
+        conversationCooldownUntil.removeAll()
         basePolicy = GuardrailPolicy.loadDefault()
         persistUIState()
         syncLog.info("operating mode switched to \(mode.rawValue)")
@@ -281,6 +342,23 @@ public final class AutoAllowEngine {
         persistUIState()
     }
 
+    public func setCrossChatEnabled(_ enabled: Bool) {
+        snapshot.crossChatEnabled = enabled
+        if !enabled {
+            cancelPendingSwitch()
+        }
+        persistUIState()
+        syncLog.info("cross-conversation auto-switch \(enabled ? "enabled" : "disabled")")
+        if enabled && !snapshot.isPaused {
+            scanNow()
+        }
+    }
+
+    public func setReturnToOriginChat(_ enabled: Bool) {
+        snapshot.returnToOriginChat = enabled
+        persistUIState()
+    }
+
     public func acknowledgeAlerts() {
         if snapshot.hasUnreadBlockedAlert {
             snapshot.hasUnreadBlockedAlert = false
@@ -289,9 +367,11 @@ public final class AutoAllowEngine {
 
     public func clearHistoryAndCache() {
         cache.clearAll()
+        conversationCooldownUntil.removeAll()
+        cancelPendingSwitch()
         snapshot.recentEntries.removeAll()
         snapshot.hasUnreadBlockedAlert = false
-        syncLog.info("cleared history and card decision cache")
+        syncLog.info("cleared history, card cache, and cross-chat cooldowns")
     }
 
     @discardableResult
@@ -312,6 +392,24 @@ public final class AutoAllowEngine {
 
     // MARK: - Internal AX Observation & Scanning
 
+    private func startBannerWatcher() {
+        let watcher = NotificationBannerWatcher(logger: syncLog) { [weak self] _ in
+            guard let self, !self.snapshot.isPaused else { return }
+            self.scheduleDebouncedScan()
+            // Schedule one gentle follow-up 700ms later in case the sidebar flag badge
+            // updates slightly after the macOS notification banner appears.
+            self.bannerFollowUpWorkItem?.cancel()
+            let followUp = DispatchWorkItem { [weak self] in
+                guard let self, !self.snapshot.isPaused, let monitor = self.monitor else { return }
+                self.inspectRoots(monitor.activeAndOffSpaceScanRoots())
+            }
+            self.bannerFollowUpWorkItem = followUp
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: followUp)
+        }
+        self.bannerWatcher = watcher
+        watcher.start()
+    }
+
     private func startMonitor() {
         let procMonitor = AXProcessMonitor(
             config: .init(
@@ -330,7 +428,9 @@ public final class AutoAllowEngine {
             onDetach: { [weak self] _ in
                 guard let self else { return }
                 self.debouncer.cancel()
+                self.cancelPendingSwitch()
                 self.cache.clearAll()
+                self.conversationCooldownUntil.removeAll()
                 self.recomputeRunState()
             },
             onSpaceChange: { [weak self] in
@@ -373,15 +473,19 @@ public final class AutoAllowEngine {
         var effectivePolicy = basePolicy
         effectivePolicy.mode = (snapshot.mode == .strict) ? .strictAllowlist : .standard
         let guardrail = CommandGuardrail(policy: effectivePolicy)
+        let reader = LiveAXTreeReader()
         let scanner = CardScanner(
-            reader: LiveAXTreeReader(),
+            reader: reader,
             config: ScanConfig(
                 nodeBudget: config.nodeBudget,
                 requirePairedDenyButton: !config.allowWithoutDeny
             )
         )
 
+        // Priority 1: Always inspect currently visible conversation(s) for an Approval Card first.
         var handled = 0
+        var blockedInCurrentPass = false
+
         for root in roots {
             guard let card = scanner.scanWindow(AXNodeRef(root)) else { continue }
             if cache.shouldSkip(fingerprint: card.fingerprint) != nil {
@@ -392,11 +496,19 @@ public final class AutoAllowEngine {
             let singleLine = card.commandText
                 .replacingOccurrences(of: "\n", with: " ⏎ ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let preview = truncate(singleLine.isEmpty ? "(空内容卡片)" : singleLine, 72)
+            let crossPrefix = pendingSwitch.map { "[跨会话: \(truncate($0.targetTitle, 20))] " } ?? ""
+            let preview = truncate(crossPrefix + (singleLine.isEmpty ? "(空内容卡片)" : singleLine), 76)
 
             switch verdict {
             case .block(let reason):
+                blockedInCurrentPass = true
                 cache.recordBlocked(fingerprint: card.fingerprint)
+                if let activeSwitch = pendingSwitch {
+                    // Record long cooldown on this conversation so we never switch-loop on a blocked command,
+                    // and STAY on this conversation so the user sees the blocked command right away.
+                    setConversationCooldown(activeSwitch.targetTitle, seconds: 600)
+                    cancelPendingSwitch()
+                }
                 snapshot.blockedCount += 1
                 snapshot.hasUnreadBlockedAlert = true
                 appendEntry(
@@ -415,6 +527,13 @@ public final class AutoAllowEngine {
             case .allow(let reason):
                 if snapshot.mode == .dryRun {
                     cache.recordBlocked(fingerprint: card.fingerprint)
+                    if let activeSwitch = pendingSwitch {
+                        setConversationCooldown(activeSwitch.targetTitle, seconds: 60)
+                        let originToRestore = activeSwitch.originTitle
+                        let targetDone = activeSwitch.targetTitle
+                        cancelPendingSwitch()
+                        maybeReturnToOriginConversation(originTitle: originToRestore, fromTarget: targetDone)
+                    }
                     snapshot.dryRunCount += 1
                     appendEntry(
                         ActivityEntry(
@@ -449,6 +568,14 @@ public final class AutoAllowEngine {
                         syncLog.info(msg)
                         osLog.info("\(msg, privacy: .public)")
                         handled += 1
+
+                        if let activeSwitch = pendingSwitch {
+                            setConversationCooldown(activeSwitch.targetTitle, seconds: 6)
+                            let originToRestore = activeSwitch.originTitle
+                            let targetDone = activeSwitch.targetTitle
+                            cancelPendingSwitch()
+                            maybeReturnToOriginConversation(originTitle: originToRestore, fromTarget: targetDone)
+                        }
                     } else {
                         appendEntry(
                             ActivityEntry(
@@ -466,8 +593,167 @@ public final class AutoAllowEngine {
                 }
             }
         }
+
+        // Priority 2: If no card was acted on in the active conversation AND we are not already
+        // mid-switch (waiting for a slow conversation load), scan Sidebar for orange-flagged background chats!
+        if handled == 0 && !blockedInCurrentPass && snapshot.crossChatEnabled && pendingSwitch == nil {
+            attemptCrossConversationSwitchIfNeeded(roots: roots, reader: reader)
+        }
+
         return handled
     }
+
+    // MARK: - Cross-Conversation Slow-Switch Coordinator
+
+    private func attemptCrossConversationSwitchIfNeeded(
+        roots: [AXUIElement],
+        reader: LiveAXTreeReader
+    ) {
+        let sidebarScanner = SidebarScanner(reader: reader)
+        let now = Date()
+        pruneConversationCooldowns(now: now)
+
+        for root in roots {
+            let scan = sidebarScanner.scanSidebar(in: AXNodeRef(root))
+            guard let targetItem = scan.flaggedBackgroundConversations.first(where: { item in
+                !isConversationInCooldown(item.cleanTitle, now: now)
+            }) else {
+                continue
+            }
+
+            let originTitle: String? = {
+                if let sel = scan.selectedConversation?.cleanTitle, !sel.isEmpty {
+                    return sel
+                }
+                if !scan.windowChatTitle.isEmpty {
+                    return scan.windowChatTitle
+                }
+                return nil
+            }()
+
+            // Prevent repeated rapid clicking on the same sidebar row while loading
+            setConversationCooldown(targetItem.cleanTitle, seconds: 12)
+
+            let pressErr = axPerformPress(targetItem.pressTarget.element)
+            guard pressErr == .success else {
+                syncLog.warn(
+                    "cross-chat sidebar AXPress failed (\(pressErr.rawValue)) for \(q(targetItem.cleanTitle))"
+                )
+                continue
+            }
+
+            let session = PendingCrossChatSwitch(
+                targetTitle: targetItem.cleanTitle,
+                originTitle: originTitle,
+                startedAt: now
+            )
+            pendingSwitch = session
+            snapshot.activeCrossChatTarget = targetItem.cleanTitle
+
+            syncLog.info(
+                "CROSS-CHAT switching to flagged conversation \(q(targetItem.cleanTitle)) (origin=\(q(originTitle ?? "none")))"
+            )
+
+            // Schedule bounded progressive probes (0.5s .. 7.0s) to handle slow conversation hydration
+            let offsets = Self.slowSwitchProbeOffsets
+            for (idx, delay) in offsets.enumerated() {
+                let isLastProbe = (idx == offsets.count - 1)
+                let work = DispatchWorkItem { [weak self, weak session] in
+                    guard let self,
+                          !self.snapshot.isPaused,
+                          let session,
+                          self.pendingSwitch === session,
+                          let monitor = self.monitor else { return }
+
+                    let roots = monitor.activeAndOffSpaceScanRoots()
+                    let acted = self.inspectRoots(roots)
+
+                    // If this was the final 7.0s probe and still no approval card appeared (e.g. the
+                    // flagged conversation is asking a plain-text / multiple-choice question rather
+                    // than a Run Command card), record a 3-minute cooldown and restore origin chat.
+                    if isLastProbe, acted == 0, self.pendingSwitch === session {
+                        self.syncLog.info(
+                            "CROSS-CHAT timeout (7.0s) without Run Command card in \(q(session.targetTitle)); cooling down 180s"
+                        )
+                        self.setConversationCooldown(session.targetTitle, seconds: 180)
+                        let originToRestore = session.originTitle
+                        let timedOutTarget = session.targetTitle
+                        self.cancelPendingSwitch()
+                        self.maybeReturnToOriginConversation(
+                            originTitle: originToRestore,
+                            fromTarget: timedOutTarget
+                        )
+                    }
+                }
+                session.retryItems.append(work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+
+            // Switch at most one flagged conversation at a time; once resolved, remaining ones
+            // will be picked up cleanly on the next event/return pass.
+            break
+        }
+    }
+
+    private func maybeReturnToOriginConversation(originTitle: String?, fromTarget: String) {
+        guard snapshot.returnToOriginChat,
+              let originTitle,
+              !originTitle.isEmpty,
+              !ConversationTitleMatcher.titlesMatch(originTitle, fromTarget) else {
+            return
+        }
+
+        returnSwitchWorkItem?.cancel()
+        // Wait 450ms after clicking Allow so Gemini dispatches the approval RPC cleanly before switching back.
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.snapshot.isPaused, let monitor = self.monitor else { return }
+            let sidebarScanner = SidebarScanner(reader: LiveAXTreeReader())
+            for root in monitor.activeAndOffSpaceScanRoots() {
+                if let originRow = sidebarScanner.findConversationRow(
+                    matchingTitle: originTitle,
+                    in: AXNodeRef(root)
+                ), !originRow.isSelected {
+                    let err = axPerformPress(originRow.pressTarget.element)
+                    if err == .success {
+                        self.syncLog.info("CROSS-CHAT restored origin conversation \(q(originTitle))")
+                    }
+                    break
+                }
+            }
+        }
+        returnSwitchWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: item)
+    }
+
+    private func cancelPendingSwitch() {
+        pendingSwitch?.cancelRetries()
+        pendingSwitch = nil
+        snapshot.activeCrossChatTarget = nil
+    }
+
+    private func conversationKey(_ title: String) -> String {
+        ConversationTitleMatcher.stripTrailingEllipsis(title).lowercased()
+    }
+
+    private func setConversationCooldown(_ title: String, seconds: TimeInterval, now: Date = Date()) {
+        conversationCooldownUntil[conversationKey(title)] = now.addingTimeInterval(seconds)
+    }
+
+    private func isConversationInCooldown(_ title: String, now: Date = Date()) -> Bool {
+        let key = conversationKey(title)
+        for (storedKey, until) in conversationCooldownUntil where until > now {
+            if storedKey == key || ConversationTitleMatcher.titlesMatch(storedKey, key) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func pruneConversationCooldowns(now: Date) {
+        conversationCooldownUntil = conversationCooldownUntil.filter { $0.value > now }
+    }
+
+    // MARK: - Testing & Helpers
 
     public func recordSyntheticEventForTesting(_ entry: ActivityEntry) {
         switch entry.kind {
@@ -525,7 +811,9 @@ public final class AutoAllowEngine {
         let state = PersistedUIState(
             mode: snapshot.mode,
             isPaused: snapshot.isPaused,
-            showCountInMenuBar: snapshot.showCountInMenuBar
+            showCountInMenuBar: snapshot.showCountInMenuBar,
+            crossChatEnabled: snapshot.crossChatEnabled,
+            returnToOriginChat: snapshot.returnToOriginChat
         )
         state.save()
     }

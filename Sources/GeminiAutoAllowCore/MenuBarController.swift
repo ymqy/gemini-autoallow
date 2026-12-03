@@ -27,8 +27,6 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         ensureStarted()
     }
 
-    /// When the user opens `GeminiAutoAllow.app` again from Finder or Spotlight,
-    /// pop open the Menu Bar menu so they immediately see the live status.
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         ensureStarted()
         statusItem?.button?.performClick(nil)
@@ -110,21 +108,25 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
                 headline: "⚪️ 待机中：等待 Gemini 启动（0% CPU）",
                 accessibilityLabel: "Gemini AutoAllow：等待 Gemini 启动"
             )
-        case .guarding(let pid):
-            let symbol = state.justClickedFlash ? "checkmark.shield.fill" : "bolt.shield.fill"
+        case .guarding:
+            let symbol: String
+            if state.justClickedFlash {
+                symbol = "checkmark.shield.fill"
+            } else if state.activeCrossChatTarget != nil {
+                symbol = "arrow.triangle.2.circlepath"
+            } else {
+                symbol = "bolt.shield.fill"
+            }
             var badge = ""
             if state.mode == .dryRun {
                 badge = "演"
             } else if state.showCountInMenuBar && state.allowedCount > 0 {
                 badge = "\(state.allowedCount)"
             }
-            let head = (state.mode == .dryRun)
-                ? "🔵 演练守护中 · Gemini (PID \(pid))"
-                : "🟢 正在守护 Gemini (PID \(pid))"
             return (
                 symbolName: symbol,
                 badgeText: badge,
-                headline: head,
+                headline: statusHeadline(for: state),
                 accessibilityLabel: "Gemini AutoAllow：正在守护 Gemini"
             )
         }
@@ -139,6 +141,9 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         case .waitingForGemini:
             return "⚪️ 待机中：等待 Gemini 启动（0% CPU）"
         case .guarding(let pid):
+            if let switchingTarget = state.activeCrossChatTarget {
+                return "🔄 跨会话切换加载中：\(truncate(switchingTarget, 22))"
+            }
             if state.mode == .dryRun {
                 return "🔵 演练守护中 · Gemini (PID \(pid))"
             }
@@ -152,7 +157,6 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         guard let item = statusItem, let button = item.button else { return }
         let spec = Self.presentation(for: state)
 
-        // Keep compact square width when there is no text badge so MacBook notches don't hide it.
         item.length = spec.badgeText.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
 
         let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
@@ -234,7 +238,27 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
         scanNowItem.isEnabled = (state.runState != .untrusted)
         menu.addItem(scanNowItem)
 
-        // 3. Guardrail Mode Submenu
+        // 3. Cross-Conversation Switches
+        let crossChatItem = NSMenuItem(
+            title: "跨会话自动切换审批（识别小旗与通知）",
+            action: #selector(handleToggleCrossChat),
+            keyEquivalent: ""
+        )
+        crossChatItem.target = self
+        crossChatItem.state = state.crossChatEnabled ? .on : .off
+        menu.addItem(crossChatItem)
+
+        let returnOriginItem = NSMenuItem(
+            title: "跨会话放行后自动切回原会话",
+            action: #selector(handleToggleReturnOrigin),
+            keyEquivalent: ""
+        )
+        returnOriginItem.target = self
+        returnOriginItem.state = state.returnToOriginChat ? .on : .off
+        returnOriginItem.isEnabled = state.crossChatEnabled
+        menu.addItem(returnOriginItem)
+
+        // 4. Guardrail Mode Submenu
         let modeMenu = NSMenu(title: "安全护栏模式")
         for candidate in OperatingMode.allCases {
             let item = NSMenuItem(
@@ -262,7 +286,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
 
         menu.addItem(.separator())
 
-        // 4. Recent Activity Feed
+        // 5. Recent Activity Feed
         let feedTitle = NSMenuItem(title: "最近审批记录（点击复制详情）", action: nil, keyEquivalent: "")
         feedTitle.isEnabled = false
         menu.addItem(feedTitle)
@@ -307,7 +331,7 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
 
         menu.addItem(.separator())
 
-        // 5. Config & Logs & Quit
+        // 6. Config & Logs & Quit
         let openConfigItem = NSMenuItem(
             title: "打开配置目录 (~/.config/gemini-autoallow)",
             action: #selector(handleOpenConfigDir),
@@ -350,6 +374,14 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
 
     @objc private func handleScanNow() {
         _ = engine.scanNow()
+    }
+
+    @objc private func handleToggleCrossChat() {
+        engine.setCrossChatEnabled(!engine.snapshot.crossChatEnabled)
+    }
+
+    @objc private func handleToggleReturnOrigin() {
+        engine.setReturnToOriginChat(!engine.snapshot.returnToOriginChat)
     }
 
     @objc private func handleSelectMode(_ sender: NSMenuItem) {

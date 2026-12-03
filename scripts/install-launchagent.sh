@@ -19,13 +19,12 @@ BIN_PATH="$APP_DIR/Contents/MacOS/gemini-autoallow"
 LOG_DIR="$REAL_HOME/.config/gemini-autoallow/logs"
 PLIST_DIR="$REAL_HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/$LABEL.plist"
-LOGIN_KC="$REAL_HOME/Library/Keychains/login.keychain-db"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-# Auto-detect stable signing identity (prefers dedicated local cert, then Apple Development, else ad-hoc '-')
+# Auto-detect stable signing identity across System & Login keychains
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
-  SIGN_IDENTITY="$(security find-identity -v -p codesigning "$LOGIN_KC" 2>/dev/null | awk -v name="\"$CERT_NAME\"" '$0 ~ name {print $2; exit}' || true)"
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -v name="\"$CERT_NAME\"" '$0 ~ name {print $2; exit}' || true)"
 fi
 if [[ -z "$SIGN_IDENTITY" ]]; then
   SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ {print $2; exit}' || true)"
@@ -66,9 +65,9 @@ cat > "$STAGE_APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1.0</string>
+  <string>1.2.0</string>
   <key>CFBundleVersion</key>
-  <string>5</string>
+  <string>6</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSMultipleInstancesProhibited</key>
