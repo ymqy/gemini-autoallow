@@ -374,7 +374,6 @@ public struct CommandGuardrail: Sendable {
             return nil
         }
 
-        // Never allow redirecting output into ~/.ssh, ~/.aws, or ~/.gnupg
         if hasUnquotedRedirectionMatching(segment, regex: credDirPattern) {
             return "sensitive credential directory modification"
         }
@@ -384,40 +383,50 @@ public struct CommandGuardrail: Sendable {
             return "sensitive credential directory access"
         }
 
-        let exe = (tokens[cmdIdx].value as NSString).lastPathComponent
-
-        // 1. Metadata-only listing / sizing (`ls`, `du`, `stat`, `test`, `[`) does not expose key contents.
         let metadataOnlyCommands: Set<String> = ["ls", "du", "stat", "test", "["]
-        if metadataOnlyCommands.contains(exe) {
-            return nil
-        }
-
-        // 2. SSH family client connection options (`-F ~/.ssh/config`, `-i ~/.ssh/key`, `-o IdentityFile=...`).
         let sshClients: Set<String> = ["ssh", "scp", "sftp", "rsync"]
-        if sshClients.contains(exe) {
-            let optionFlagsWithArg: Set<String> = ["-F", "-i", "-o", "-E"]
-            var idx = cmdIdx + 1
-            while idx < tokens.count {
-                let val = tokens[idx].value
-                if optionFlagsWithArg.contains(val) {
-                    // Next token is a connection option value (e.g. `-F ~/.ssh/config`), not a copied payload!
-                    idx += 2
+        let sshOptionFlags: Set<String> = ["-F", "-i", "-o", "-E"]
+        let allKnownCommands = defaultSafeExecutables.union(privilegedHostBinaries)
+
+        // Track active sub-command across WebKit space-flattened lines (`then echo ... else ... ssh -F ~/.ssh/config`)
+        var activeExe = (tokens[cmdIdx].value as NSString).lastPathComponent
+
+        for idx in cmdIdx..<tokens.count {
+            let tok = tokens[idx]
+            let val = tok.value
+            let base = (val as NSString).lastPathComponent
+
+            if !tok.wasQuoted {
+                if shellControlKeywords.contains(val) {
                     continue
                 }
-                if val.hasPrefix("-F") || val.hasPrefix("-i") || val.hasPrefix("-o") {
-                    idx += 1
-                    continue
+                if allKnownCommands.contains(base),
+                   idx == cmdIdx || (idx > 0 && !sshOptionFlags.contains(tokens[idx - 1].value)) {
+                    activeExe = base
                 }
-                if val.range(of: credDirPattern, options: [.regularExpression, .caseInsensitive]) != nil {
-                    // Positional argument (e.g. `scp ~/.ssh/id_ed25519 remote:/tmp`) is exfiltrating/modifying keys!
-                    return "sensitive credential directory access"
-                }
-                idx += 1
             }
-            return nil
+
+            guard val.range(of: credDirPattern, options: [.regularExpression, .caseInsensitive]) != nil else {
+                continue
+            }
+
+            if metadataOnlyCommands.contains(activeExe) {
+                continue
+            }
+
+            if sshClients.contains(activeExe) {
+                if val.hasPrefix("-F") || val.hasPrefix("-i") || val.hasPrefix("-o") {
+                    continue
+                }
+                if idx > cmdIdx && !tokens[idx - 1].wasQuoted && sshOptionFlags.contains(tokens[idx - 1].value) {
+                    continue
+                }
+            }
+
+            return "sensitive credential directory access"
         }
 
-        return "sensitive credential directory access"
+        return nil
     }
 
     private static func splitTopLevelStatements(_ text: String) -> [String] {
