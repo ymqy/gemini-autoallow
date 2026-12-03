@@ -189,9 +189,14 @@ public func axIsAttributeSettable(_ element: AXUIElement, _ attribute: String) -
 /// when `AXPress` returns `-25205` (`kAXErrorActionUnsupported`).
 public func axActivateSidebarRow(_ element: AXUIElement) -> (ok: Bool, detail: String) {
     let directActions = axActionNames(element)
+    var swiftUICellDispatched = false
     for action in [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String] where directActions.contains(action) {
-        if AXUIElementPerformAction(element, action as CFString) == .success {
+        let err = AXUIElementPerformAction(element, action as CFString)
+        if err == .success {
             return (true, "\(action)(self)")
+        }
+        if action == (kAXPressAction as String) && err == .actionUnsupported {
+            swiftUICellDispatched = true
         }
     }
 
@@ -276,6 +281,9 @@ public func axActivateSidebarRow(_ element: AXUIElement) -> (ok: Bool, detail: S
 
     let role = axString(element, kAXRoleAttribute as String) ?? "?"
     let pRole = axParent(element).flatMap { axString($0, kAXRoleAttribute as String) } ?? "nil"
+    if swiftUICellDispatched && role == (kAXButtonRole as String) && (pRole == "AXCell" || pRole == (kAXRowRole as String)) {
+        return (true, "AXPress(swiftui-cell)")
+    }
     return (false, "unsupported(role=\(role),actions=\(directActions),parent=\(pRole))")
 }
 
