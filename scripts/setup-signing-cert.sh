@@ -22,7 +22,7 @@ if [[ -f "$LOGIN_KC" ]]; then
   done
 fi
 
-EXISTING_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk -v name="\"$CERT_NAME\"" '$0 ~ name {print $2; exit}')"
+EXISTING_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk -v name="\"$CERT_NAME\"" '$0 ~ name {print $2; exit}' || true)"
 
 if [[ -n "$EXISTING_HASH" ]]; then
   echo "==> Found existing valid code-signing certificate: $CERT_NAME ($EXISTING_HASH)"
@@ -74,17 +74,16 @@ EOF
     sudo security add-trusted-cert -d -r trustRoot -k "$SYSTEM_KC" "$TMPD/cert.pem"
   fi
 
-  EXISTING_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk -v name="\"$CERT_NAME\"" '$0 ~ name {print $2; exit}')"
+  EXISTING_HASH="$(security find-identity -v -p codesigning 2>/dev/null | awk -v name="\"$CERT_NAME\"" '$0 ~ name {print $2; exit}' || true)"
   if [[ -z "$EXISTING_HASH" ]]; then
     echo "ERROR: Certificate imported, but codesigning identity was not detected." >&2
     security find-identity -p codesigning
     exit 1
   fi
   echo "==> Created & trusted stable certificate: $CERT_NAME ($EXISTING_HASH)"
+  echo "==> Clearing old ad-hoc TCC hash entry for $LABEL..."
+  tccutil reset Accessibility "$LABEL" 2>/dev/null || true
 fi
-
-echo "==> Clearing old ad-hoc TCC hash entry for $LABEL..."
-tccutil reset Accessibility "$LABEL" 2>/dev/null || true
 
 echo "==> Re-signing & restarting GeminiAutoAllow.app with stable certificate..."
 "$ROOT_DIR/scripts/install-launchagent.sh"
@@ -93,5 +92,5 @@ echo "==> Verifying Designated Requirement (anchored to certificate, NOT binary 
 codesign -d -r- "$REAL_HOME/Applications/GeminiAutoAllow.app" 2>&1 || true
 
 echo ""
-echo "==> Done! Grant Accessibility permission ONE final time from the Menu Bar icon."
+echo "==> Done! Ensure Accessibility permission is enabled for GeminiAutoAllow in System Settings."
 echo "    All future code updates and rebuilds will retain this certificate and never drop permission."

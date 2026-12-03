@@ -19,6 +19,7 @@ BIN_PATH="$APP_DIR/Contents/MacOS/gemini-autoallow"
 LOG_DIR="$REAL_HOME/.config/gemini-autoallow/logs"
 PLIST_DIR="$REAL_HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/$LABEL.plist"
+GUI_DOMAIN="gui/$(id -u)"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 # Auto-detect stable signing identity across System & Login keychains
@@ -65,9 +66,9 @@ cat > "$STAGE_APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.2.0</string>
+  <string>1.2.1</string>
   <key>CFBundleVersion</key>
-  <string>6</string>
+  <string>7</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSMultipleInstancesProhibited</key>
@@ -91,6 +92,20 @@ fi
 codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE_APP"
 codesign --verify --deep --strict "$STAGE_APP"
 
+# Unload any active LaunchAgent BEFORE replacing $APP_DIR so launchd/BTM never sees an in-flight binary swap
+echo "==> Stopping previous $LABEL instance (if running)..."
+launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
+if [[ -f "$PLIST_PATH" ]] 2>/dev/null; then
+  launchctl bootout "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null || true
+fi
+killall gemini-autoallow 2>/dev/null || true
+for _ in {1..25}; do
+  if ! launchctl print "$GUI_DOMAIN/$LABEL" >/dev/null 2>&1 && ! pgrep -x gemini-autoallow >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
 echo "==> Installing $APP_DIR atomically..."
 rm -rf "$APP_DIR"
 mv "$STAGE_APP" "$APP_DIR"
@@ -105,13 +120,18 @@ for arg in "$@"; do
     <string>$arg</string>"
 done
 
-if mkdir -p "$PLIST_DIR" 2>/dev/null && cat > "$PLIST_PATH" 2>/dev/null <<EOF
+STAGE_PLIST="$STAGE_ROOT/$LABEL.plist"
+cat > "$STAGE_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>$LABEL</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>$LABEL</string>
+  </array>
   <key>ProgramArguments</key>
   <array>
     <string>$BIN_PATH</string>$EXTRA_ARGS
@@ -129,17 +149,52 @@ if mkdir -p "$PLIST_DIR" 2>/dev/null && cat > "$PLIST_PATH" 2>/dev/null <<EOF
 </dict>
 </plist>
 EOF
-then
-  GUI_DOMAIN="gui/$(id -u)"
-  launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
-  killall gemini-autoallow 2>/dev/null || true
+plutil -lint "$STAGE_PLIST" >/dev/null
+
+if mkdir -p "$PLIST_DIR" 2>/dev/null && cp -f "$STAGE_PLIST" "$PLIST_PATH" 2>/dev/null; then
+  chmod 644 "$PLIST_PATH" 2>/dev/null || true
+  xattr -c "$PLIST_PATH" 2>/dev/null || true
   : > "$LOG_DIR/daemon.log"
   : > "$LOG_DIR/daemon.err.log"
-  launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH"
-  launchctl kickstart -kp "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
-  sleep 1
-  echo "==> LaunchAgent live startup log:"
-  cat "$LOG_DIR/daemon.log"
+
+  launchctl enable "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
+
+  BOOTSTRAPPED=0
+  for delay in 0.4 0.8 1.5; do
+    if launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null; then
+      BOOTSTRAPPED=1
+      break
+    fi
+    if launchctl print "$GUI_DOMAIN/$LABEL" >/dev/null 2>&1; then
+      BOOTSTRAPPED=1
+      break
+    fi
+    sleep "$delay"
+    launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
+    launchctl enable "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
+  done
+
+  if [[ "$BOOTSTRAPPED" -eq 0 ]]; then
+    if launchctl load -w "$PLIST_PATH" 2>/dev/null && launchctl print "$GUI_DOMAIN/$LABEL" >/dev/null 2>&1; then
+      BOOTSTRAPPED=1
+    fi
+  fi
+
+  if [[ "$BOOTSTRAPPED" -eq 1 ]]; then
+    launchctl kickstart -kp "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
+    echo "==> Registered & started LaunchAgent: $PLIST_PATH"
+  else
+    echo "==> LaunchAgent bootstrap blocked by macOS Background Items (check '系统设置 -> 通用 -> 登录项与扩展 -> 允许在后台运行')."
+    echo "==> Starting $APP_DIR directly via LaunchServices..."
+    open -g -a "$APP_DIR"
+  fi
+
+  for _ in {1..15}; do
+    [[ -s "$LOG_DIR/daemon.log" ]] && break
+    sleep 0.2
+  done
+  echo "==> Live startup log:"
+  cat "$LOG_DIR/daemon.log" || true
 else
   echo "==> Packaged & verified $APP_DIR."
 fi

@@ -122,12 +122,12 @@ enum AppRuntimeHolder {
     static var launchObserver: NSObjectProtocol?
 }
 
-let syncLog = SyncLogger()
+let bootstrapLog = SyncLogger()
 let options: DaemonOptions
 do {
     options = try DaemonOptions.parse(Array(CommandLine.arguments.dropFirst()))
 } catch {
-    syncLog.error(error.localizedDescription)
+    bootstrapLog.error(error.localizedDescription)
     print(DaemonOptions.usage)
     exit(1)
 }
@@ -136,6 +136,12 @@ if options.showHelp {
     print(DaemonOptions.usage)
     exit(0)
 }
+
+let defaultLogFileURL = realUserHomeDirectory()
+    .appendingPathComponent(".config/gemini-autoallow/logs/daemon.log")
+let syncLog = options.runOnce
+    ? bootstrapLog
+    : SyncLogger(mirrorFileURL: defaultLogFileURL)
 
 let engineConfig = AutoAllowEngine.Config(
     bundleID: options.bundleID,
