@@ -160,6 +160,107 @@ public func axPerformPress(_ element: AXUIElement) -> AXError {
     AXUIElementPerformAction(element, kAXPressAction as CFString)
 }
 
+public func axIsAttributeSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
+    var settable = DarwinBoolean(false)
+    let err = AXUIElementIsAttributeSettable(element, attribute as CFString, &settable)
+    return err == .success && settable.boolValue
+}
+
+/// Background-safe activation for SwiftUI / NSOutlineView sidebar rows (`SidebarListStyleModifier`).
+/// Handles controls that expose `AXPress` directly, on a child/ancestor, OR via `AXSelected` / `AXSelectedRows`
+/// when `AXPress` returns `-25205` (`kAXErrorActionUnsupported`).
+public func axActivateSidebarRow(_ element: AXUIElement) -> (ok: Bool, detail: String) {
+    let directActions = axActionNames(element)
+    for action in [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String] where directActions.contains(action) {
+        if AXUIElementPerformAction(element, action as CFString) == .success {
+            return (true, "\(action)(self)")
+        }
+    }
+
+    var childBudget = 16
+    func tryDescendants(_ current: AXUIElement, depth: Int) -> String? {
+        guard depth <= 3, childBudget > 0 else { return nil }
+        for child in axChildren(current) {
+            guard childBudget > 0 else { break }
+            childBudget -= 1
+            let lbl = (nodeLabel(child) ?? "").lowercased()
+            if lbl == "more" || lbl == "更多" || lbl.contains("menu") {
+                continue
+            }
+            let actions = axActionNames(child)
+            for action in [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String] where actions.contains(action) {
+                if AXUIElementPerformAction(child, action as CFString) == .success {
+                    return "\(action)(child)"
+                }
+            }
+            if let hit = tryDescendants(child, depth: depth + 1) {
+                return hit
+            }
+        }
+        return nil
+    }
+    if let hit = tryDescendants(element, depth: 1) {
+        return (true, hit)
+    }
+
+    var enclosingRow: AXUIElement? = (axString(element, kAXRoleAttribute as String) == (kAXRowRole as String)) ? element : nil
+    var enclosingOutline: AXUIElement?
+    var cursor: AXUIElement? = element
+    for _ in 0..<6 {
+        guard let parent = cursor.flatMap(axParent) else { break }
+        let pRole = axString(parent, kAXRoleAttribute as String) ?? ""
+        if pRole == (kAXWindowRole as String) || pRole == "AXSplitGroup" || pRole == "AXApplication" {
+            break
+        }
+        if pRole == (kAXRowRole as String) && enclosingRow == nil {
+            enclosingRow = parent
+        }
+        if pRole == (kAXOutlineRole as String) || pRole == (kAXTableRole as String) || pRole == "AXList" {
+            enclosingOutline = parent
+            break
+        }
+        if enclosingRow == nil {
+            let pActions = axActionNames(parent)
+            if pActions.contains(kAXPressAction as String),
+               AXUIElementPerformAction(parent, kAXPressAction as CFString) == .success {
+                return (true, "AXPress(parent:\(pRole))")
+            }
+        }
+        cursor = parent
+    }
+
+    let rowCandidate = enclosingRow ?? element
+    if let outline = enclosingOutline,
+       axIsAttributeSettable(outline, kAXSelectedRowsAttribute as String) {
+        let rowsArray = [rowCandidate] as CFArray
+        if AXUIElementSetAttributeValue(outline, kAXSelectedRowsAttribute as CFString, rowsArray) == .success {
+            _ = AXUIElementSetAttributeValue(rowCandidate, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+            return (true, "AXSelectedRows(outline)")
+        }
+    }
+    if axIsAttributeSettable(rowCandidate, kAXSelectedAttribute as String),
+       AXUIElementSetAttributeValue(rowCandidate, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+        return (true, "AXSelected(row)")
+    }
+    if axIsAttributeSettable(element, kAXSelectedAttribute as String),
+       AXUIElementSetAttributeValue(element, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+        return (true, "AXSelected(self)")
+    }
+
+    let excludedActions: Set<String> = ["AXShowMenu", "AXScrollToVisible", "AXDelete", "AXCancel"]
+    for target in [element, rowCandidate] {
+        for action in axActionNames(target) where !excludedActions.contains(action) {
+            if AXUIElementPerformAction(target, action as CFString) == .success {
+                return (true, "custom(\(action))")
+            }
+        }
+    }
+
+    let role = axString(element, kAXRoleAttribute as String) ?? "?"
+    let pRole = axParent(element).flatMap { axString($0, kAXRoleAttribute as String) } ?? "nil"
+    return (false, "unsupported(role=\(role),actions=\(directActions),parent=\(pRole))")
+}
+
 /// Human-readable identity of one node. Never traverses children; safe inside callbacks.
 public func describeNode(_ element: AXUIElement) -> String {
     let role = axString(element, kAXRoleAttribute as String) ?? "?"

@@ -748,10 +748,10 @@ public final class AutoAllowEngine: @unchecked Sendable {
 
             setConversationCooldownOnWorker(targetItem.cleanTitle, seconds: 12, now: now)
 
-            let pressErr = axPerformPress(targetItem.pressTarget.element)
-            guard pressErr == .success else {
+            let activation = axActivateSidebarRow(targetItem.pressTarget.element)
+            guard activation.ok else {
                 syncLog.warn(
-                    "cross-chat sidebar AXPress failed (\(pressErr.rawValue)) for \(q(targetItem.cleanTitle))"
+                    "cross-chat sidebar activation failed (\(activation.detail)) for \(q(targetItem.cleanTitle))"
                 )
                 continue
             }
@@ -765,7 +765,7 @@ public final class AutoAllowEngine: @unchecked Sendable {
             mutateSnapshot { $0.activeCrossChatTarget = targetItem.cleanTitle }
 
             syncLog.info(
-                "CROSS-CHAT switching to flagged conversation \(q(targetItem.cleanTitle)) (origin=\(q(originTitle ?? "none")))"
+                "CROSS-CHAT switching via \(activation.detail) to \(q(targetItem.cleanTitle)) (origin=\(q(originTitle ?? "none")))"
             )
 
             let offsets = Self.slowSwitchProbeOffsets
@@ -819,9 +819,9 @@ public final class AutoAllowEngine: @unchecked Sendable {
                     matchingTitle: originTitle,
                     in: AXNodeRef(root)
                 ), !originRow.isSelected {
-                    let err = axPerformPress(originRow.pressTarget.element)
-                    if err == .success {
-                        self.syncLog.info("CROSS-CHAT restored origin conversation \(q(originTitle))")
+                    let restore = axActivateSidebarRow(originRow.pressTarget.element)
+                    if restore.ok {
+                        self.syncLog.info("CROSS-CHAT restored origin conversation \(q(originTitle)) via \(restore.detail)")
                     }
                     break
                 }

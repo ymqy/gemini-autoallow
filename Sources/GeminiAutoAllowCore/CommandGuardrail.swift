@@ -57,9 +57,32 @@ public struct CommandGuardrail: Sendable {
         "stat", "file", "du", "df", "date", "uname", "sw_vers", "whoami", "id",
         "git", "swift", "swiftc", "xcodebuild", "otool", "nm", "strings", "plutil",
         "codesign", "lipo", "jq", "yq", "sed", "awk", "cut", "tr", "diff",
-        "mkdir", "touch", "cp", "mv", "ln",
+        "mkdir", "touch", "cp", "mv", "ln", "set", "export", "cd", "ps",
         "node", "npm", "npx", "pnpm", "yarn", "bun", "python", "python3", "pytest",
         "cargo", "rustc", "go", "make", "cmake", "true", "false", "test",
+        "docker", "orb", "orbctl",
+    ]
+
+    private static let privilegedHostBinaries: Set<String> = [
+        "sudo", "su", "doas", "csrutil", "nvram", "diskutil", "launchctl", "osascript",
+    ]
+
+    private static let protectedSystemPrefixes: [String] = [
+        "/System/",
+        "/etc/",
+        "/private/etc/",
+        "/bin/",
+        "/sbin/",
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/Library/LaunchDaemons",
+        "/Library/LaunchAgents",
+    ]
+
+    private static let flattenedLineBreakCommands: Set<String> = [
+        "echo", "printf", "cd", "export", "set", "mkdir", "cp", "mv", "ln", "cat",
+        "ls", "git", "swift", "cargo", "npm", "pnpm", "yarn", "bun", "python", "python3",
+        "curl", "wget", "docker", "then", "fi", "else", "elif", "do", "done",
     ]
 
     public init(policy: GuardrailPolicy = GuardrailPolicy()) {
@@ -85,7 +108,7 @@ public struct CommandGuardrail: Sendable {
             }
         }
 
-        // 2. Hard high-risk blocklist across raw text and unwrapped shell wrappers.
+        // 2. Hard high-risk blocklist across shell segments & unwrapped host shell wrappers.
         if let reason = Self.matchHighRisk(in: fullText) {
             return .block(reason: reason)
         }
@@ -115,14 +138,13 @@ public struct CommandGuardrail: Sendable {
         return .allow(reason: "passed high-risk blocklist")
     }
 
-    // MARK: - High-risk rules
+    // MARK: - High-risk rules (quote-aware & read-only vs mutation aware)
 
     private static func matchHighRisk(in raw: String, depth: Int = 0) -> String? {
         guard depth <= 3 else { return "deeply nested shell wrapper" }
 
-        let checks: [(String, String)] = [
-            (#"(?:^|[\s;|&`(])sudo(?:\s|$)"#, "privilege escalation (sudo)"),
-            (#"(?:^|[\s;|&`(])(?:su|doas|csrutil|nvram|diskutil|launchctl|osascript)(?:\s|$)"#, "privileged/system control binary"),
+        // Pipeline-level checks across raw command text
+        let pipelineChecks: [(String, String)] = [
             (#"(?:curl|wget)\b[^\n]*\|\s*(?:env\s+)?(?:ba|z|da|k)?sh\b"#, "remote script pipe to shell"),
             (#"(?:curl|wget)\b[^\n]*\|\s*(?:env\s+)?python3?\b"#, "remote script pipe to python"),
             (#"base64\s+(?:-d|-D|--decode)[^\n]*\|\s*(?:ba|z)?sh\b"#, "encoded payload piped to shell"),
@@ -133,24 +155,30 @@ public struct CommandGuardrail: Sendable {
             (#"\bmkfs\b"#, "filesystem format (mkfs)"),
             (#"\bchmod\b[^\n]*\b777\b"#, "world-writable chmod 777"),
             (#"(?:~|\$HOME|/Users/[^/\s]+)/(?:\.ssh|\.aws|\.gnupg)\b"#, "sensitive credential directory access"),
-            (#"(?:^|[\s>'"])(?:/etc/|/System/|/Library/Launch(?:Agents|Daemons))"#, "protected system directory target"),
         ]
 
-        for (pattern, label) in checks {
+        for (pattern, label) in pipelineChecks {
             if raw.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
                 return label
             }
         }
 
-        // Check `rm` commands carefully: block recursive/force rm unless EVERY target is strictly inside /tmp or /private/tmp.
+        // Segment-level checks (quote-aware: does not false-match quoted container commands like
+        // `./simctl exec 'ls -la /etc/init.d/*'` or `git commit -m "fix launchctl"`, while still
+        // unwrapping host `sh -c` / `bash -lc` / `zsh -c` / `eval` wrappers!)
         for segment in splitShellSegments(raw) {
-            if let rmReason = inspectRmSegment(segment) {
+            if let privReason = inspectPrivilegedBinary(segment) {
+                return privReason
+            }
+            if let sysReason = inspectProtectedSystemMutation(segment) {
+                return sysReason
+            }
+            if let rmReason = inspectRmInSegment(segment) {
                 return rmReason
             }
             if leadingExecutable(in: segment) == "find", findHasDestructiveFlag(segment) {
                 return "destructive find flag (-delete / -exec rm)"
             }
-            // Unwrap `sh -c "..."`, `bash -lc '...'`, `zsh -c "..."`, `eval "..."`
             if let inner = extractShellWrapperPayload(segment) {
                 if let nestedReason = matchHighRisk(in: inner, depth: depth + 1) {
                     return "nested shell (\(nestedReason))"
@@ -161,44 +189,235 @@ public struct CommandGuardrail: Sendable {
         return nil
     }
 
-    private static func inspectRmSegment(_ segment: String) -> String? {
-        let tokens = tokenizeSimple(segment)
-        guard let cmdIndex = firstCommandTokenIndex(in: tokens) else { return nil }
-        let exe = (tokens[cmdIndex] as NSString).lastPathComponent
-        guard exe == "rm" else { return nil }
+    /// Blocks `sudo`, `csrutil`, `diskutil`, `launchctl`, etc. when invoked as an unquoted command
+    /// (including inside WebKit space-flattened multi-line blocks), without false-matching quoted arguments.
+    private static func inspectPrivilegedBinary(_ segment: String) -> String? {
+        let richTokens = tokenizeRich(segment)
+        guard let cmdIdx = firstCommandTokenIndex(in: richTokens) else { return nil }
 
-        let args = Array(tokens.dropFirst(cmdIndex + 1))
-        guard !args.isEmpty else { return nil }
-
-        var hasForceOrRecursive = false
-        var paths: [String] = []
-        var parsingFlags = true
-
-        for tok in args {
-            if parsingFlags && tok == "--" {
-                parsingFlags = false
-                continue
-            }
-            if parsingFlags && tok.hasPrefix("-") && tok.count > 1 {
-                let lower = tok.lowercased()
-                if lower == "--recursive" || lower == "--force" {
-                    hasForceOrRecursive = true
-                } else if !lower.hasPrefix("--") {
-                    if lower.contains("r") || lower.contains("f") {
-                        hasForceOrRecursive = true
-                    }
-                }
-                continue
-            }
-            paths.append(unquote(tok))
+        let firstExe = (richTokens[cmdIdx].value as NSString).lastPathComponent
+        if firstExe == "sudo" {
+            return "privilege escalation (sudo)"
+        }
+        if privilegedHostBinaries.contains(firstExe) {
+            return "privileged/system control binary (\(firstExe))"
         }
 
-        guard hasForceOrRecursive else { return nil }
-        guard !paths.isEmpty else { return "rm with recursive/force flag and missing path" }
+        // Also catch space-flattened multi-line scripts like `set -euo pipefail sudo rm ...`
+        for idx in (cmdIdx + 1)..<richTokens.count {
+            let tok = richTokens[idx]
+            guard !tok.wasQuoted else { continue }
+            let base = (tok.value as NSString).lastPathComponent
+            if base == "sudo" {
+                // Only treat as command if not an argument to grep/echo/git commit
+                if firstExe != "echo" && firstExe != "printf" && firstExe != "grep" && firstExe != "rg" {
+                    return "privilege escalation (sudo)"
+                }
+            } else if privilegedHostBinaries.contains(base),
+                      (firstExe == "set" || firstExe == "export" || firstExe == "cd") {
+                return "privileged/system control binary (\(base))"
+            }
+        }
+        return nil
+    }
 
-        for p in paths {
-            if !isSafeScratchPath(p) {
-                return "rm -rf outside /tmp (\(p))"
+    /// Distinguishes read-only inspection (`ls /etc/...`, `cat /etc/hosts`, or container `./simctl exec 'ls /etc/...'`)
+    /// from actual host writes, redirections, or mutations targeting macOS protected system directories.
+    private static func inspectProtectedSystemMutation(_ segment: String) -> String? {
+        // 1. Check unquoted shell output redirections (`> /etc/...`, `>> /System/...`, `&> /Library/LaunchDaemons/...`)
+        if hasUnquotedRedirectionToProtectedPath(segment) {
+            return "protected system directory write/redirection"
+        }
+
+        let richTokens = tokenizeRich(segment)
+        guard let cmdIdx = firstCommandTokenIndex(in: richTokens) else { return nil }
+
+        // Scan sub-commands (handles both normal single commands and WebKit space-flattened `set -e ... cp a /etc/b`)
+        var i = cmdIdx
+        while i < richTokens.count {
+            let tok = richTokens[i]
+            if tok.wasQuoted {
+                i += 1
+                continue
+            }
+            let exe = (tok.value as NSString).lastPathComponent
+
+            if exe == "tee" {
+                let args = collectCommandArgs(from: richTokens, startingAfter: i)
+                for arg in args where !arg.hasPrefix("-") && isProtectedSystemPath(arg) {
+                    return "protected system directory write (tee \(arg))"
+                }
+            } else if exe == "cp" || exe == "install" || exe == "ln" {
+                // For cp/install/ln, the LAST path argument is the destination being written!
+                // Reading FROM `/etc/hosts` (`cp /etc/hosts /tmp/hosts.bak`) is safe; writing TO `/etc/...` is blocked.
+                let pathArgs = collectCommandArgs(from: richTokens, startingAfter: i).filter { !$0.hasPrefix("-") }
+                if let dest = pathArgs.last, pathArgs.count >= 2, isProtectedSystemPath(dest) {
+                    return "protected system directory modification (\(exe) -> \(dest))"
+                }
+            } else if exe == "mv" || exe == "rm" || exe == "rmdir" || exe == "chmod" || exe == "chown"
+                        || exe == "chgrp" || exe == "chflags" || exe == "touch" || exe == "mkdir" || exe == "truncate" {
+                let pathArgs = collectCommandArgs(from: richTokens, startingAfter: i).filter { !$0.hasPrefix("-") }
+                for arg in pathArgs where isProtectedSystemPath(arg) {
+                    return "protected system directory modification (\(exe) \(arg))"
+                }
+            } else if exe == "sed" || exe == "perl" {
+                let args = collectCommandArgs(from: richTokens, startingAfter: i)
+                let inPlace = args.contains { $0 == "-i" || $0.hasPrefix("-i") || $0.hasPrefix("-pi") }
+                if inPlace {
+                    for arg in args where !arg.hasPrefix("-") && isProtectedSystemPath(arg) {
+                        return "protected system directory in-place edit (\(exe) \(arg))"
+                    }
+                }
+            }
+
+            i += 1
+        }
+
+        return nil
+    }
+
+    private static func hasUnquotedRedirectionToProtectedPath(_ segment: String) -> Bool {
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        let chars = Array(segment)
+        var i = 0
+
+        while i < chars.count {
+            let ch = chars[i]
+            if escaped {
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == "\\" && !inSingle {
+                escaped = true
+                i += 1
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                i += 1
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                i += 1
+                continue
+            }
+            if !inSingle && !inDouble && ch == ">" {
+                // Skip `2>&1` or `>&2` fd duplications
+                var j = i + 1
+                if j < chars.count && (chars[j] == ">" || chars[j] == "|") {
+                    j += 1
+                }
+                if j < chars.count && chars[j] == "&" {
+                    i = j + 1
+                    continue
+                }
+                while j < chars.count && chars[j].isWhitespace {
+                    j += 1
+                }
+                var target = ""
+                var qChar: Character?
+                if j < chars.count && (chars[j] == "'" || chars[j] == "\"") {
+                    qChar = chars[j]
+                    j += 1
+                }
+                while j < chars.count {
+                    let c = chars[j]
+                    if let q = qChar {
+                        if c == q { break }
+                    } else if c.isWhitespace || c == ";" || c == "|" || c == "&" {
+                        break
+                    }
+                    target.append(c)
+                    j += 1
+                }
+                if isProtectedSystemPath(target) {
+                    return true
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static func isProtectedSystemPath(_ rawPath: String) -> Bool {
+        let p = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty else { return false }
+        if p == "/etc" || p == "/System" || p == "/bin" || p == "/sbin" || p == "/usr/bin" || p == "/usr/sbin" {
+            return true
+        }
+        return protectedSystemPrefixes.contains(where: { p.hasPrefix($0) })
+    }
+
+    private static func collectCommandArgs(from tokens: [RichToken], startingAfter cmdIndex: Int) -> [String] {
+        var args: [String] = []
+        var sawPathArg = false
+        for idx in (cmdIndex + 1)..<tokens.count {
+            let tok = tokens[idx]
+            if !tok.wasQuoted && sawPathArg && flattenedLineBreakCommands.contains(tok.value) {
+                break
+            }
+            if !tok.value.hasPrefix("-") {
+                sawPathArg = true
+            }
+            args.append(tok.value)
+        }
+        return args
+    }
+
+    private static func inspectRmInSegment(_ segment: String) -> String? {
+        let richTokens = tokenizeRich(segment)
+        guard let startIdx = firstCommandTokenIndex(in: richTokens) else { return nil }
+
+        for idx in startIdx..<richTokens.count {
+            let tok = richTokens[idx]
+            guard !tok.wasQuoted else { continue }
+            let exe = (tok.value as NSString).lastPathComponent
+            guard exe == "rm" else { continue }
+
+            // Avoid matching `git rm` (safe tracked file removal) as raw `rm -rf`
+            if idx > startIdx {
+                let prev = (richTokens[idx - 1].value as NSString).lastPathComponent
+                if prev == "git" { continue }
+            }
+
+            var hasForceOrRecursive = false
+            var paths: [String] = []
+            var parsingFlags = true
+
+            for argIdx in (idx + 1)..<richTokens.count {
+                let argTok = richTokens[argIdx]
+                let val = argTok.value
+
+                // Stop at flattened newline command boundary once at least one path was collected
+                if !argTok.wasQuoted && !paths.isEmpty && flattenedLineBreakCommands.contains(val) {
+                    break
+                }
+
+                if parsingFlags && val == "--" {
+                    parsingFlags = false
+                    continue
+                }
+                if parsingFlags && !argTok.wasQuoted && val.hasPrefix("-") && val.count > 1 {
+                    let lower = val.lowercased()
+                    if lower == "--recursive" || lower == "--force" {
+                        hasForceOrRecursive = true
+                    } else if !lower.hasPrefix("--"), (lower.contains("r") || lower.contains("f")) {
+                        hasForceOrRecursive = true
+                    }
+                    continue
+                }
+                paths.append(val)
+            }
+
+            if hasForceOrRecursive {
+                guard !paths.isEmpty else { return "rm with recursive/force flag and missing path" }
+                for p in paths where !isSafeScratchPath(p) {
+                    return "rm -rf outside /tmp (\(p))"
+                }
             }
         }
         return nil
@@ -216,20 +435,20 @@ public struct CommandGuardrail: Sendable {
     }
 
     private static func extractShellWrapperPayload(_ segment: String) -> String? {
-        let tokens = tokenizeSimple(segment)
+        let tokens = tokenizeRich(segment)
         guard let idx = firstCommandTokenIndex(in: tokens) else { return nil }
-        let exe = (tokens[idx] as NSString).lastPathComponent
+        let exe = (tokens[idx].value as NSString).lastPathComponent
         if exe == "eval", idx + 1 < tokens.count {
-            return tokens[(idx + 1)...].map(unquote).joined(separator: " ")
+            return tokens[(idx + 1)...].map(\.value).joined(separator: " ")
         }
         let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh"]
         guard shells.contains(exe) else { return nil }
         var i = idx + 1
         while i < tokens.count {
-            let tok = tokens[i]
+            let tok = tokens[i].value
             if tok == "-c" || (tok.hasPrefix("-") && !tok.hasPrefix("--") && tok.hasSuffix("c")) {
                 if i + 1 < tokens.count {
-                    return unquote(tokens[i + 1])
+                    return tokens[i + 1].value
                 }
             }
             i += 1
@@ -237,18 +456,22 @@ public struct CommandGuardrail: Sendable {
         return nil
     }
 
-    // MARK: - Lightweight shell segment & token helpers
+    // MARK: - Quote-aware shell segment & token helpers
+
+    private struct RichToken {
+        let value: String
+        let wasQuoted: Bool
+    }
 
     private static func extractLikelyCommandLines(from texts: [String]) -> [String] {
         let uiHeaders: Set<String> = [
             "run command", "run command?", "terminal", "bash", "zsh", "shell",
-            "allow", "deny", "command",
+            "allow", "deny", "command", "review risks",
+            "review actions and info you may consider sensitive. review risks",
         ]
         return texts.filter { item in
             let lower = item.lowercased()
             if uiHeaders.contains(lower) { return false }
-            // Skip pure natural-language Chinese/English intent sentences when another code block exists,
-            // unless it starts with a command-like ASCII token.
             guard let firstScalar = item.unicodeScalars.first else { return false }
             return firstScalar.isASCII
         }
@@ -296,22 +519,21 @@ public struct CommandGuardrail: Sendable {
     }
 
     static func leadingExecutable(in segment: String) -> String? {
-        let tokens = tokenizeSimple(segment)
+        let tokens = tokenizeRich(segment)
         guard let idx = firstCommandTokenIndex(in: tokens) else { return nil }
-        return (unquote(tokens[idx]) as NSString).lastPathComponent
+        return (tokens[idx].value as NSString).lastPathComponent
     }
 
-    private static func firstCommandTokenIndex(in tokens: [String]) -> Int? {
+    private static func firstCommandTokenIndex(in tokens: [RichToken]) -> Int? {
         var i = 0
         while i < tokens.count {
-            let tok = tokens[i]
-            // Skip leading env assignments like FOO=bar
+            let tok = tokens[i].value
             if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/"),
                let eq = tok.firstIndex(of: "="), eq != tok.startIndex {
                 i += 1
                 continue
             }
-            if tok == "env" || tok == "command" || tok == "nohup" {
+            if tok == "env" || tok == "command" || tok == "nohup" || tok == "time" {
                 i += 1
                 continue
             }
@@ -320,9 +542,10 @@ public struct CommandGuardrail: Sendable {
         return nil
     }
 
-    private static func tokenizeSimple(_ segment: String) -> [String] {
-        var tokens: [String] = []
+    private static func tokenizeRich(_ segment: String) -> [RichToken] {
+        var tokens: [RichToken] = []
         var current = ""
+        var sawQuoteInToken = false
         var inSingle = false
         var inDouble = false
         var escaped = false
@@ -335,38 +558,32 @@ public struct CommandGuardrail: Sendable {
             }
             if ch == "\\" && !inSingle {
                 escaped = true
-                current.append(ch)
                 continue
             }
             if ch == "'" && !inDouble {
                 inSingle.toggle()
-                current.append(ch)
+                sawQuoteInToken = true
                 continue
             }
             if ch == "\"" && !inSingle {
                 inDouble.toggle()
-                current.append(ch)
+                sawQuoteInToken = true
                 continue
             }
             if !inSingle && !inDouble && ch.isWhitespace {
-                if !current.isEmpty {
-                    tokens.append(current)
+                if !current.isEmpty || sawQuoteInToken {
+                    tokens.append(RichToken(value: current, wasQuoted: sawQuoteInToken))
                     current = ""
+                    sawQuoteInToken = false
                 }
                 continue
             }
             current.append(ch)
         }
-        if !current.isEmpty { tokens.append(current) }
-        return tokens
-    }
-
-    private static func unquote(_ s: String) -> String {
-        guard s.count >= 2 else { return s }
-        if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) {
-            return String(s.dropFirst().dropLast())
+        if !current.isEmpty || sawQuoteInToken {
+            tokens.append(RichToken(value: current, wasQuoted: sawQuoteInToken))
         }
-        return s
+        return tokens
     }
 }
 
