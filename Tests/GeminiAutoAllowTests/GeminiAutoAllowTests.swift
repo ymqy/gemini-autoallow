@@ -280,4 +280,37 @@ struct GeminiAutoAllowTests {
         #expect(alertSpec.symbolName == "exclamationmark.shield.fill")
         #expect(alertSpec.badgeText == "!")
     }
+
+    @Test("CardScanner resolves approval card directly from off-Space AXHostingView container root")
+    func offSpaceHostingContainerScan() {
+        let denyBtn = MockNode(id: 10, role: "AXButton", desc: "Deny")
+        let allowBtn = MockNode(id: 11, role: "AXButton", desc: "Allow, keyboard shortcut Command Return")
+        let hostingContainer = MockNode(
+            id: 1,
+            role: "AXGroup",
+            subrole: "AXHostingView",
+            children: [
+                MockNode(
+                    id: 2,
+                    role: "AXScrollArea",
+                    children: [
+                        MockNode(
+                            id: 3,
+                            role: "AXGroup",
+                            children: [
+                                MockNode(id: 4, role: "AXStaticText", value: "ls -la /tmp"),
+                                MockNode(id: 5, role: "AXGroup", children: [denyBtn, allowBtn]),
+                            ]
+                        )
+                    ]
+                )
+            ]
+        )
+
+        let scanner = CardScanner(reader: MockTreeReader())
+        let candidate = scanner.scanWindow(hostingContainer)
+        #expect(candidate != nil)
+        #expect(candidate?.allowButton == allowBtn)
+        #expect(candidate?.commandText == "ls -la /tmp")
+    }
 }
