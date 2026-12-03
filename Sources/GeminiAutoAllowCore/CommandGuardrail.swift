@@ -60,11 +60,15 @@ public struct CommandGuardrail: Sendable {
         "mkdir", "touch", "cp", "mv", "ln", "set", "export", "cd", "ps",
         "node", "npm", "npx", "pnpm", "yarn", "bun", "python", "python3", "pytest",
         "cargo", "rustc", "go", "make", "cmake", "true", "false", "test",
-        "docker", "orb", "orbctl",
+        "docker", "orb", "orbctl", "ssh", "scp", "sftp", "rsync",
     ]
 
     private static let privilegedHostBinaries: Set<String> = [
-        "sudo", "su", "doas", "csrutil", "nvram", "diskutil", "launchctl", "osascript",
+        "sudo", "su", "doas", "csrutil", "nvram", "launchctl", "osascript",
+    ]
+
+    private static let localInterpreters: Set<String> = [
+        "sh", "bash", "zsh", "dash", "ksh", "python", "python3", "osascript", "perl", "ruby", "node",
     ]
 
     private static let protectedSystemPrefixes: [String] = [
@@ -82,7 +86,11 @@ public struct CommandGuardrail: Sendable {
     private static let flattenedLineBreakCommands: Set<String> = [
         "echo", "printf", "cd", "export", "set", "mkdir", "cp", "mv", "ln", "cat",
         "ls", "git", "swift", "cargo", "npm", "pnpm", "yarn", "bun", "python", "python3",
-        "curl", "wget", "docker", "then", "fi", "else", "elif", "do", "done",
+        "curl", "wget", "docker", "ssh", "if", "then", "fi", "else", "elif", "do", "done",
+    ]
+
+    private static let shellControlKeywords: Set<String> = [
+        "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "!",
     ]
 
     public init(policy: GuardrailPolicy = GuardrailPolicy()) {
@@ -94,28 +102,27 @@ public struct CommandGuardrail: Sendable {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        // Fail closed when a mystery dialog has no extractable text at all.
         guard !cleaned.isEmpty else {
             return .block(reason: "empty card text (fail-closed)")
         }
 
         let fullText = cleaned.joined(separator: "\n")
 
-        // 1. User-configured extra block substrings.
         for pattern in policy.extraBlockedSubstrings where !pattern.isEmpty {
             if fullText.localizedCaseInsensitiveContains(pattern) {
                 return .block(reason: "matched custom blocked pattern: \(pattern)")
             }
         }
 
-        // 2. Hard high-risk blocklist across shell segments & unwrapped host shell wrappers.
         if let reason = Self.matchHighRisk(in: fullText) {
             return .block(reason: reason)
         }
 
-        // 3. In strictAllowlist mode, extract likely command lines and verify leading executables.
         if policy.mode == .strictAllowlist {
-            let candidateLines = Self.extractLikelyCommandLines(from: cleaned)
+            let strippedText = Self.stripNonExecutedHeredocs(fullText)
+            let candidateLines = Self.extractLikelyCommandLines(
+                from: strippedText.components(separatedBy: .newlines)
+            )
             guard !candidateLines.isEmpty else {
                 return .block(reason: "strict mode: no recognizable command line in card")
             }
@@ -138,22 +145,13 @@ public struct CommandGuardrail: Sendable {
         return .allow(reason: "passed high-risk blocklist")
     }
 
-    // MARK: - High-risk rules (100% quote-aware, container-aware & read/write aware)
+    // MARK: - High-risk rules (quote-aware, heredoc-aware, container/SSH-aware & read/write aware)
 
     private static func matchHighRisk(in raw: String, depth: Int = 0) -> String? {
         guard depth <= 3 else { return "deeply nested shell wrapper" }
 
-        // 1. Host sensitive credential directories (always block even if mounted/copied into containers).
-        if raw.range(
-            of: #"(?:~|\$HOME|/Users/[^/\s]+)/(?:\.ssh|\.aws|\.gnupg)\b"#,
-            options: [.regularExpression, .caseInsensitive]
-        ) != nil {
-            return "sensitive credential directory access"
-        }
+        let effectiveRaw = stripNonExecutedHeredocs(raw)
 
-        // 2. Top-level unquoted pipeline & command pattern checks (masks '...' and "..." string literals
-        // so container subcommands like `./simctl isp-exec '... curl ... | sh ...'` never false-trigger
-        // host pipeline rules, while host `curl "url" | sh` and `sh -c "curl | sh"` remain blocked!).
         let unquotedPipelineChecks: [(String, String)] = [
             (#"(?:curl|wget)\b[^|]*\|\s*(?:env\s+)?(?:ba|z|da|k)?sh\b"#, "remote script pipe to shell"),
             (#"(?:curl|wget)\b[^|]*\|\s*(?:env\s+)?python3?\b"#, "remote script pipe to python"),
@@ -166,7 +164,7 @@ public struct CommandGuardrail: Sendable {
             (#"\bchmod\b[^\n]*\b777\b"#, "world-writable chmod 777"),
         ]
 
-        for statement in splitTopLevelStatements(raw) {
+        for statement in splitTopLevelStatements(effectiveRaw) {
             let masked = maskQuotedLiterals(statement)
             for (pattern, label) in unquotedPipelineChecks {
                 if masked.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
@@ -175,8 +173,10 @@ public struct CommandGuardrail: Sendable {
             }
         }
 
-        // 3. Segment-level checks + recursive host shell unwrapping (`sh -c`, `bash -lc`, `zsh -c`, `eval`).
-        for segment in splitShellSegments(raw) {
+        for segment in splitShellSegments(effectiveRaw) {
+            if let credReason = inspectCredentialAccess(segment) {
+                return credReason
+            }
             if let privReason = inspectPrivilegedBinary(segment) {
                 return privReason
             }
@@ -197,6 +197,227 @@ public struct CommandGuardrail: Sendable {
         }
 
         return nil
+    }
+
+    // MARK: - Non-executed Heredoc Stripper (`cat << 'EOF' > script.sh ... EOF` for remote SSH)
+
+    /// Strips the literal body of `cat`/`tee` file-creation heredocs when the generated file is NOT
+    /// executed by a local shell in the same command (e.g. when sent over `ssh host 'bash -s' < file`),
+    /// while preserving any `> target` redirection header so writes to `/etc` or `~/.ssh` still block.
+    private static func stripNonExecutedHeredocs(_ raw: String) -> String {
+        guard raw.contains("<<") else { return raw }
+
+        let pattern = #"<<-?\s*(?:'([A-Za-z_][A-Za-z0-9_]*)'|"([A-Za-z_][A-Za-z0-9_]*)"|([A-Za-z_][A-Za-z0-9_]*))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
+
+        var output = ""
+        var cursor = raw.startIndex
+        var strippedAny = false
+
+        while cursor < raw.endIndex {
+            let nsRange = NSRange(cursor..<raw.endIndex, in: raw)
+            guard let match = regex.firstMatch(in: raw, range: nsRange),
+                  let matchRange = Range(match.range, in: raw) else {
+                output.append(contentsOf: raw[cursor..<raw.endIndex])
+                break
+            }
+
+            // Ensure `<<` is not inside quotes in the prefix since `cursor`
+            let prefixSlice = String(raw[cursor..<matchRange.lowerBound])
+            if isInsideQuotes(atEndOf: output + prefixSlice) {
+                output.append(contentsOf: raw[cursor..<matchRange.upperBound])
+                cursor = matchRange.upperBound
+                continue
+            }
+
+            let marker: String = [1, 2, 3].compactMap { idx -> String? in
+                let r = match.range(at: idx)
+                guard r.location != NSNotFound, let sr = Range(r, in: raw) else { return nil }
+                return String(raw[sr])
+            }.first ?? ""
+
+            guard !marker.isEmpty else {
+                output.append(contentsOf: raw[cursor..<matchRange.upperBound])
+                cursor = matchRange.upperBound
+                continue
+            }
+
+            // Identify receiver command before `<<` in the current statement
+            let currentStmtPrefix = lastStatementFragment(in: output + prefixSlice)
+            let receiverExe = leadingExecutable(in: currentStmtPrefix) ?? ""
+            if localInterpreters.contains(receiverExe) || privilegedHostBinaries.contains(receiverExe) {
+                // `bash << EOF` or `sudo ... << EOF` executes locally — do NOT strip!
+                output.append(contentsOf: raw[cursor..<matchRange.upperBound])
+                cursor = matchRange.upperBound
+                continue
+            }
+
+            output.append(contentsOf: prefixSlice)
+
+            // Preserve any immediate `> target` or `>> target` redirection right after `<< 'EOF'`
+            var afterHeader = matchRange.upperBound
+            let (redirText, afterRedir) = consumeImmediateRedirection(in: raw, from: afterHeader)
+            if !redirText.isEmpty {
+                output.append(" ")
+                output.append(redirText)
+                afterHeader = afterRedir
+            }
+
+            // Locate standalone closing `marker` token (works for both `\nEOF\n` and space-flattened `... EOF if ssh`)
+            let escapedMarker = NSRegularExpression.escapedPattern(for: marker)
+            let closePattern = #"(?:^|\n|\s)"# + escapedMarker + #"(?=\s|\n|;|$)"#
+            if let closeRegex = try? NSRegularExpression(pattern: closePattern),
+               let closeMatch = closeRegex.firstMatch(
+                   in: raw,
+                   range: NSRange(afterHeader..<raw.endIndex, in: raw)
+               ),
+               let closeRange = Range(closeMatch.range, in: raw) {
+                output.append("\n")
+                strippedAny = true
+                cursor = closeRange.upperBound
+            } else {
+                // Unclosed heredoc: do not strip (fail safe)
+                return raw
+            }
+        }
+
+        guard strippedAny else { return raw }
+
+        // Safety check: if the remaining unquoted host commands invoke a local shell or `chmod +x`
+        // to run the newly written script on THIS Mac, inspect the full unstripped text instead!
+        let unquotedOuter = maskQuotedLiterals(output)
+        let localExecPattern = #"(?:^|[;&|\n]\s*)(?:(?:ba|z|da|k)?sh|source|\.)\s+\S+|\bchmod\s+\+x\b"#
+        if unquotedOuter.range(of: localExecPattern, options: .regularExpression) != nil {
+            return raw
+        }
+
+        return output
+    }
+
+    private static func isInsideQuotes(atEndOf text: String) -> Bool {
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        for ch in text {
+            if escaped {
+                escaped = false
+                continue
+            }
+            if ch == "\\" && !inSingle {
+                escaped = true
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+            } else if ch == "\"" && !inSingle {
+                inDouble.toggle()
+            }
+        }
+        return inSingle || inDouble
+    }
+
+    private static func lastStatementFragment(in text: String) -> String {
+        let parts = splitShellSegments(text)
+        return parts.last ?? text
+    }
+
+    private static func consumeImmediateRedirection(
+        in text: String,
+        from start: String.Index
+    ) -> (String, String.Index) {
+        var i = start
+        while i < text.endIndex, text[i] == " " || text[i] == "\t" {
+            i = text.index(after: i)
+        }
+        guard i < text.endIndex, text[i] == ">" else {
+            return ("", start)
+        }
+        var captured = ">"
+        i = text.index(after: i)
+        if i < text.endIndex, text[i] == ">" {
+            captured.append(">")
+            i = text.index(after: i)
+        }
+        while i < text.endIndex, text[i] == " " || text[i] == "\t" {
+            captured.append(text[i])
+            i = text.index(after: i)
+        }
+        var quote: Character?
+        if i < text.endIndex, text[i] == "'" || text[i] == "\"" {
+            quote = text[i]
+            captured.append(text[i])
+            i = text.index(after: i)
+        }
+        while i < text.endIndex {
+            let c = text[i]
+            if let q = quote {
+                captured.append(c)
+                i = text.index(after: i)
+                if c == q { break }
+            } else if c.isWhitespace || c == ";" || c == "|" || c == "&" {
+                break
+            } else {
+                captured.append(c)
+                i = text.index(after: i)
+            }
+        }
+        return (captured, i)
+    }
+
+    // MARK: - Fine-grained Credential Directory Guard (`~/.ssh`, `~/.aws`, `~/.gnupg`)
+
+    /// Allows normal SSH client config/identity connection flags (`ssh -F ~/.ssh/config`, `ssh -i ~/.ssh/id_...`)
+    /// and directory metadata checks (`ls`/`du`/`stat`), while blocking secret key/credential reads or mutations.
+    private static func inspectCredentialAccess(_ segment: String) -> String? {
+        let credDirPattern = #"(?:~|\$HOME|/Users/[^/\s'"]+)/(?:\.ssh|\.aws|\.gnupg)(?:/|\b)"#
+        guard segment.range(of: credDirPattern, options: [.regularExpression, .caseInsensitive]) != nil else {
+            return nil
+        }
+
+        // Never allow redirecting output into ~/.ssh, ~/.aws, or ~/.gnupg
+        if hasUnquotedRedirectionMatching(segment, regex: credDirPattern) {
+            return "sensitive credential directory modification"
+        }
+
+        let tokens = tokenizeRich(segment)
+        guard let cmdIdx = firstCommandTokenIndex(in: tokens) else {
+            return "sensitive credential directory access"
+        }
+
+        let exe = (tokens[cmdIdx].value as NSString).lastPathComponent
+
+        // 1. Metadata-only listing / sizing (`ls`, `du`, `stat`, `test`, `[`) does not expose key contents.
+        let metadataOnlyCommands: Set<String> = ["ls", "du", "stat", "test", "["]
+        if metadataOnlyCommands.contains(exe) {
+            return nil
+        }
+
+        // 2. SSH family client connection options (`-F ~/.ssh/config`, `-i ~/.ssh/key`, `-o IdentityFile=...`).
+        let sshClients: Set<String> = ["ssh", "scp", "sftp", "rsync"]
+        if sshClients.contains(exe) {
+            let optionFlagsWithArg: Set<String> = ["-F", "-i", "-o", "-E"]
+            var idx = cmdIdx + 1
+            while idx < tokens.count {
+                let val = tokens[idx].value
+                if optionFlagsWithArg.contains(val) {
+                    // Next token is a connection option value (e.g. `-F ~/.ssh/config`), not a copied payload!
+                    idx += 2
+                    continue
+                }
+                if val.hasPrefix("-F") || val.hasPrefix("-i") || val.hasPrefix("-o") {
+                    idx += 1
+                    continue
+                }
+                if val.range(of: credDirPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                    // Positional argument (e.g. `scp ~/.ssh/id_ed25519 remote:/tmp`) is exfiltrating/modifying keys!
+                    return "sensitive credential directory access"
+                }
+                idx += 1
+            }
+            return nil
+        }
+
+        return "sensitive credential directory access"
     }
 
     private static func splitTopLevelStatements(_ text: String) -> [String] {
@@ -296,8 +517,6 @@ public struct CommandGuardrail: Sendable {
         return out
     }
 
-    /// Blocks `sudo`, `csrutil`, `diskutil`, `launchctl`, etc. when invoked as an unquoted command
-    /// (including inside WebKit space-flattened multi-line blocks), without false-matching quoted arguments.
     private static func inspectPrivilegedBinary(_ segment: String) -> String? {
         let richTokens = tokenizeRich(segment)
         guard let cmdIdx = firstCommandTokenIndex(in: richTokens) else { return nil }
@@ -306,19 +525,26 @@ public struct CommandGuardrail: Sendable {
         if firstExe == "sudo" {
             return "privilege escalation (sudo)"
         }
-        if privilegedHostBinaries.contains(firstExe) {
+        if firstExe == "diskutil" {
+            if !isReadOnlyDiskutil(tokens: richTokens, diskutilIndex: cmdIdx) {
+                return "privileged/system control binary (diskutil)"
+            }
+        } else if privilegedHostBinaries.contains(firstExe) {
             return "privileged/system control binary (\(firstExe))"
         }
 
-        // Also catch space-flattened multi-line scripts like `set -euo pipefail sudo rm ...`
         for idx in (cmdIdx + 1)..<richTokens.count {
             let tok = richTokens[idx]
             guard !tok.wasQuoted else { continue }
             let base = (tok.value as NSString).lastPathComponent
             if base == "sudo" {
-                // Only treat as command if not an argument to grep/echo/git commit
                 if firstExe != "echo" && firstExe != "printf" && firstExe != "grep" && firstExe != "rg" {
                     return "privilege escalation (sudo)"
+                }
+            } else if base == "diskutil" {
+                if (firstExe == "set" || firstExe == "export" || firstExe == "cd"),
+                   !isReadOnlyDiskutil(tokens: richTokens, diskutilIndex: idx) {
+                    return "privileged/system control binary (diskutil)"
                 }
             } else if privilegedHostBinaries.contains(base),
                       (firstExe == "set" || firstExe == "export" || firstExe == "cd") {
@@ -328,10 +554,19 @@ public struct CommandGuardrail: Sendable {
         return nil
     }
 
-    /// Distinguishes read-only inspection (`ls /etc/...`, `cat /etc/hosts`, or container `./simctl exec 'ls /etc/...'`)
-    /// from actual host writes, redirections, or mutations targeting macOS protected system directories.
+    private static func isReadOnlyDiskutil(tokens: [RichToken], diskutilIndex: Int) -> Bool {
+        guard diskutilIndex + 1 < tokens.count else { return false }
+        let sub = tokens[diskutilIndex + 1].value.lowercased()
+        if sub == "list" || sub == "info" || sub == "activity" {
+            return true
+        }
+        if sub == "apfs", diskutilIndex + 2 < tokens.count, tokens[diskutilIndex + 2].value.lowercased() == "list" {
+            return true
+        }
+        return false
+    }
+
     private static func inspectProtectedSystemMutation(_ segment: String) -> String? {
-        // 1. Check unquoted shell output redirections (`> /etc/...`, `>> /System/...`, `&> /Library/LaunchDaemons/...`)
         if hasUnquotedRedirectionToProtectedPath(segment) {
             return "protected system directory write/redirection"
         }
@@ -339,7 +574,6 @@ public struct CommandGuardrail: Sendable {
         let richTokens = tokenizeRich(segment)
         guard let cmdIdx = firstCommandTokenIndex(in: richTokens) else { return nil }
 
-        // Scan sub-commands (handles both normal single commands and WebKit space-flattened `set -e ... cp a /etc/b`)
         var i = cmdIdx
         while i < richTokens.count {
             let tok = richTokens[i]
@@ -355,8 +589,6 @@ public struct CommandGuardrail: Sendable {
                     return "protected system directory write (tee \(arg))"
                 }
             } else if exe == "cp" || exe == "install" || exe == "ln" {
-                // For cp/install/ln, the LAST path argument is the destination being written!
-                // Reading FROM `/etc/hosts` (`cp /etc/hosts /tmp/hosts.bak`) is safe; writing TO `/etc/...` is blocked.
                 let pathArgs = collectCommandArgs(from: richTokens, startingAfter: i).filter { !$0.hasPrefix("-") }
                 if let dest = pathArgs.last, pathArgs.count >= 2, isProtectedSystemPath(dest) {
                     return "protected system directory modification (\(exe) -> \(dest))"
@@ -384,6 +616,25 @@ public struct CommandGuardrail: Sendable {
     }
 
     private static func hasUnquotedRedirectionToProtectedPath(_ segment: String) -> Bool {
+        for target in unquotedRedirectionTargets(in: segment) {
+            if isProtectedSystemPath(target) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasUnquotedRedirectionMatching(_ segment: String, regex: String) -> Bool {
+        for target in unquotedRedirectionTargets(in: segment) {
+            if target.range(of: regex, options: [.regularExpression, .caseInsensitive]) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func unquotedRedirectionTargets(in segment: String) -> [String] {
+        var targets: [String] = []
         var inSingle = false
         var inDouble = false
         var escaped = false
@@ -413,7 +664,6 @@ public struct CommandGuardrail: Sendable {
                 continue
             }
             if !inSingle && !inDouble && ch == ">" {
-                // Skip `2>&1` or `>&2` fd duplications
                 var j = i + 1
                 if j < chars.count && (chars[j] == ">" || chars[j] == "|") {
                     j += 1
@@ -441,13 +691,13 @@ public struct CommandGuardrail: Sendable {
                     target.append(c)
                     j += 1
                 }
-                if isProtectedSystemPath(target) {
-                    return true
+                if !target.isEmpty {
+                    targets.append(target)
                 }
             }
             i += 1
         }
-        return false
+        return targets
     }
 
     private static func isProtectedSystemPath(_ rawPath: String) -> Bool {
@@ -485,7 +735,6 @@ public struct CommandGuardrail: Sendable {
             let exe = (tok.value as NSString).lastPathComponent
             guard exe == "rm" else { continue }
 
-            // Avoid matching `git rm` (safe tracked file removal) as raw `rm -rf`
             if idx > startIdx {
                 let prev = (richTokens[idx - 1].value as NSString).lastPathComponent
                 if prev == "git" { continue }
@@ -499,7 +748,6 @@ public struct CommandGuardrail: Sendable {
                 let argTok = richTokens[argIdx]
                 let val = argTok.value
 
-                // Stop at flattened newline command boundary once at least one path was collected
                 if !argTok.wasQuoted && !paths.isEmpty && flattenedLineBreakCommands.contains(val) {
                     break
                 }
@@ -572,9 +820,10 @@ public struct CommandGuardrail: Sendable {
 
     private static func extractLikelyCommandLines(from texts: [String]) -> [String] {
         let uiHeaders: Set<String> = [
-            "run command", "run command?", "terminal", "bash", "zsh", "shell",
-            "allow", "deny", "command", "review risks",
+            "run command", "run command?", "运行命令", "terminal", "bash", "zsh", "shell",
+            "allow", "deny", "command", "命令", "review risks", "了解相关风险",
             "review actions and info you may consider sensitive. review risks",
+            "请审核你认为可能敏感的操作和信息。了解相关风险",
         ]
         return texts.filter { item in
             let lower = item.lowercased()
@@ -635,6 +884,10 @@ public struct CommandGuardrail: Sendable {
         var i = 0
         while i < tokens.count {
             let tok = tokens[i].value
+            if !tokens[i].wasQuoted && shellControlKeywords.contains(tok) {
+                i += 1
+                continue
+            }
             if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/"),
                let eq = tok.firstIndex(of: "="), eq != tok.startIndex {
                 i += 1
