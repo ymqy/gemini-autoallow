@@ -239,6 +239,9 @@ public final class AutoAllowEngine: @unchecked Sendable {
     private var basePolicy: GuardrailPolicy
     private var monitor: AXProcessMonitor?
     private var bannerWatcher: NotificationBannerWatcher?
+    private var reloadDirFD: Int32 = -1
+    private var reloadSource: DispatchSourceFileSystemObject?
+    private var reloadInProgress = false
 
     public var snapshot: EngineSnapshot {
         stateLock.lock()
@@ -289,7 +292,9 @@ public final class AutoAllowEngine: @unchecked Sendable {
 
     public func start() {
         workerQueue.async { [weak self] in
-            _ = self?.refreshTrustAndAttachmentOnWorker(promptTrust: false)
+            guard let self else { return }
+            self.startHotReloadWatcherOnWorker()
+            _ = self.refreshTrustAndAttachmentOnWorker(promptTrust: false)
         }
     }
 
@@ -301,10 +306,97 @@ public final class AutoAllowEngine: @unchecked Sendable {
             self.returnSwitchWorkItem?.cancel()
             self.bannerFollowUpWorkItem?.cancel()
             self.flashClearWorkItem?.cancel()
+            self.stopHotReloadWatcherOnWorker()
             self.bannerWatcher?.stop()
             self.bannerWatcher = nil
             self.monitor?.stop()
             self.monitor = nil
+        }
+    }
+
+    // MARK: - Zero-Polling Unsandboxed Self-Sign & Hot-Reload Trigger (kqueue EVFILT_VNODE)
+
+    private func startHotReloadWatcherOnWorker() {
+        guard config.persistPreferences, reloadSource == nil else { return }
+        let configDir = realUserHomeDirectory()
+            .appendingPathComponent(".config/gemini-autoallow", isDirectory: true)
+        try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+
+        let triggerURL = configDir.appendingPathComponent("reload.trigger")
+        try? FileManager.default.removeItem(at: triggerURL)
+
+        let fd = Darwin.open(configDir.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        reloadDirFD = fd
+
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .rename],
+            queue: workerQueue
+        )
+        src.setEventHandler { [weak self] in
+            self?.checkHotReloadTriggerOnWorker(configDir: configDir)
+        }
+        src.setCancelHandler {
+            Darwin.close(fd)
+        }
+        reloadSource = src
+        src.resume()
+    }
+
+    private func stopHotReloadWatcherOnWorker() {
+        reloadSource?.cancel()
+        reloadSource = nil
+        reloadDirFD = -1
+    }
+
+    private func checkHotReloadTriggerOnWorker(configDir: URL) {
+        guard !reloadInProgress else { return }
+        let triggerURL = configDir.appendingPathComponent("reload.trigger")
+        guard FileManager.default.fileExists(atPath: triggerURL.path) else { return }
+        try? FileManager.default.removeItem(at: triggerURL)
+
+        let repoFileURL = configDir.appendingPathComponent("repo-path.txt")
+        let repoPath = (try? String(contentsOf: repoFileURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? realUserHomeDirectory().appendingPathComponent("projects/gemini-autoallow").path
+        let scriptPath = (repoPath as NSString).appendingPathComponent("scripts/install-launchagent.sh")
+
+        var st = stat()
+        guard stat(scriptPath, &st) == 0, st.st_uid == getuid() else {
+            syncLog.warn("HOT-RELOAD ignored: missing or untrusted script at \(scriptPath)")
+            return
+        }
+
+        reloadInProgress = true
+        syncLog.info("HOT-RELOAD trigger detected; staging & signing updated bundle via \(scriptPath)...")
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [scriptPath, "--hot-swap"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            if proc.terminationStatus == 0 {
+                syncLog.info("HOT-RELOAD bundle updated cleanly; exiting for launchd KeepAlive respawn")
+                DispatchQueue.main.async {
+                    NSApplication.shared.terminate(nil)
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+                    Darwin.exit(0)
+                }
+            } else {
+                reloadInProgress = false
+                syncLog.error("HOT-RELOAD failed (exit \(proc.terminationStatus)): \(truncate(output.replacingOccurrences(of: "\n", with: " "), 200))")
+            }
+        } catch {
+            reloadInProgress = false
+            syncLog.error("HOT-RELOAD spawn error: \(error.localizedDescription)")
         }
     }
 

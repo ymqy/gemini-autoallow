@@ -22,6 +22,16 @@ PLIST_PATH="$PLIST_DIR/$LABEL.plist"
 GUI_DOMAIN="gui/$(id -u)"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
+HOT_SWAP=0
+PASSTHROUGH_ARGS=()
+for arg in "$@"; do
+  if [[ "$arg" == "--hot-swap" ]]; then
+    HOT_SWAP=1
+  else
+    PASSTHROUGH_ARGS+=("$arg")
+  fi
+done
+
 # Auto-detect stable signing identity across System & Login keychains
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
@@ -31,6 +41,10 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
   SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ {print $2; exit}' || true)"
 fi
 if [[ -z "$SIGN_IDENTITY" ]]; then
+  if [[ -d "$APP_DIR" ]] && codesign -d -r- "$APP_DIR" 2>&1 | grep -q "certificate"; then
+    echo "ERROR: Keychain is blocked by sandbox (cannot read '$CERT_NAME'); refusing to overwrite certificate signature with ad-hoc." >&2
+    exit 3
+  fi
   SIGN_IDENTITY="-"
 fi
 
@@ -43,6 +57,7 @@ STAGE_ROOT="$(mktemp -d /tmp/gemini-autoallow-stage.XXXXXX)"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
 STAGE_APP="$STAGE_ROOT/$APP_NAME"
 mkdir -p "$STAGE_APP/Contents/MacOS" "$APPS_PARENT" "$LOG_DIR"
+printf '%s\n' "$ROOT_DIR" > "$REAL_HOME/.config/gemini-autoallow/repo-path.txt" 2>/dev/null || true
 chmod 755 "$APPS_PARENT" 2>/dev/null || true
 xattr -d com.apple.quarantine "$APPS_PARENT" 2>/dev/null || true
 
@@ -92,6 +107,17 @@ fi
 codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE_APP"
 codesign --verify --deep --strict "$STAGE_APP"
 
+if [[ "$HOT_SWAP" -eq 1 ]]; then
+  echo "==> Hot-swapping signed $APP_DIR in-place for launchd KeepAlive respawn..."
+  rm -rf "$APP_DIR"
+  mv "$STAGE_APP" "$APP_DIR"
+  xattr -cr "$APP_DIR" 2>/dev/null || true
+  if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -f -R -trusted "$APP_DIR" 2>/dev/null || true
+  fi
+  exit 0
+fi
+
 # Unload any active LaunchAgent BEFORE replacing $APP_DIR so launchd/BTM never sees an in-flight binary swap
 echo "==> Stopping previous $LABEL instance (if running)..."
 launchctl bootout "$GUI_DOMAIN/$LABEL" 2>/dev/null || true
@@ -115,10 +141,12 @@ if [[ -x "$LSREGISTER" ]]; then
 fi
 
 EXTRA_ARGS=""
-for arg in "$@"; do
-  EXTRA_ARGS="$EXTRA_ARGS
+if [[ ${#PASSTHROUGH_ARGS[@]} -gt 0 ]]; then
+  for arg in "${PASSTHROUGH_ARGS[@]}"; do
+    EXTRA_ARGS="$EXTRA_ARGS
     <string>$arg</string>"
-done
+  done
+fi
 
 STAGE_PLIST="$STAGE_ROOT/$LABEL.plist"
 cat > "$STAGE_PLIST" <<EOF
