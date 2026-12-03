@@ -3,6 +3,7 @@ set -euo pipefail
 
 LABEL="io.local.gemini-autoallow"
 APP_NAME="GeminiAutoAllow.app"
+CERT_NAME="${CERT_NAME:-GeminiAutoAllow Local Signing}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 USER_NAME="$(id -un)"
 if [[ -d "/Users/$USER_NAME" ]]; then
@@ -18,7 +19,20 @@ BIN_PATH="$APP_DIR/Contents/MacOS/gemini-autoallow"
 LOG_DIR="$REAL_HOME/.config/gemini-autoallow/logs"
 PLIST_DIR="$REAL_HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/$LABEL.plist"
+LOGIN_KC="$REAL_HOME/Library/Keychains/login.keychain-db"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+# Auto-detect stable signing identity (prefers dedicated local cert, then Apple Development, else ad-hoc '-')
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning "$LOGIN_KC" 2>/dev/null | awk -v name="\"$CERT_NAME\"" '$0 ~ name {print $2; exit}' || true)"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ {print $2; exit}' || true)"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="-"
+fi
 
 echo "==> Building release binary..."
 cd "$ROOT_DIR"
@@ -52,9 +66,9 @@ cat > "$STAGE_APP/Contents/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.3</string>
+  <string>1.1.0</string>
   <key>CFBundleVersion</key>
-  <string>4</string>
+  <string>5</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSMultipleInstancesProhibited</key>
@@ -69,7 +83,13 @@ EOF
 
 plutil -lint "$STAGE_APP/Contents/Info.plist" >/dev/null
 xattr -cr "$STAGE_APP" 2>/dev/null || true
-codesign --force --deep --sign - "$STAGE_APP"
+
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "==> Signing ad-hoc (tip: run ./scripts/setup-signing-cert.sh once for permanent TCC-stable signing)..."
+else
+  echo "==> Signing with stable certificate identity: $SIGN_IDENTITY..."
+fi
+codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE_APP"
 codesign --verify --deep --strict "$STAGE_APP"
 
 echo "==> Installing $APP_DIR atomically..."
