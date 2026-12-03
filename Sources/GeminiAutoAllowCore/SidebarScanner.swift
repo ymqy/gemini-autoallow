@@ -392,7 +392,7 @@ public struct SidebarScanner<Reader: AXTreeReading> {
             return nil
         }
 
-        if role == "AXGroup" && primaryChildButtons == 0 {
+        if role == "AXGroup" && primaryChildButtons == 0 && directTitle == nil && directDesc == nil {
             return nil
         }
 
@@ -420,7 +420,8 @@ public struct SidebarScanner<Reader: AXTreeReading> {
             || selectedByPrefix
             || (!windowChatTitle.isEmpty && ConversationTitleMatcher.titlesMatch(cleanTitle, windowChatTitle))
 
-        guard (hasFlag || isSelected || role != "AXGroup") && !cleanTitle.contains("\n") && cleanTitle.count <= 90 else {
+        guard (hasFlag || isSelected || role != "AXGroup" || directTitle != nil || directDesc != nil)
+              && !cleanTitle.contains("\n") && cleanTitle.count <= 90 else {
             return nil
         }
 

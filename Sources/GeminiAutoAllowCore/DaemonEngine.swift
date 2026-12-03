@@ -804,7 +804,7 @@ public final class AutoAllowEngine: @unchecked Sendable {
         let sidebarDue = forceSidebarScan || (now.timeIntervalSince(lastSidebarScanAt) >= Self.opportunisticSidebarMinInterval)
         if handled == 0 && !blockedInCurrentPass && currentSnap.crossChatEnabled && pendingSwitch == nil && sidebarDue {
             lastSidebarScanAt = now
-            attemptCrossConversationSwitchOnWorker(roots: roots, reader: reader, now: now)
+            attemptCrossConversationSwitchOnWorker(roots: roots, reader: reader, now: now, logSummary: forceSidebarScan)
         }
 
         return handled
@@ -815,13 +815,18 @@ public final class AutoAllowEngine: @unchecked Sendable {
     private func attemptCrossConversationSwitchOnWorker(
         roots: [AXUIElement],
         reader: LiveAXTreeReader,
-        now: Date
+        now: Date,
+        logSummary: Bool = false
     ) {
         let sidebarScanner = SidebarScanner(reader: reader)
         pruneConversationCooldownsOnWorker(now: now)
 
         for root in roots {
             let scan = sidebarScanner.scanSidebar(in: AXNodeRef(root))
+            if logSummary {
+                let flaggedNames = scan.flaggedBackgroundConversations.map(\.cleanTitle).joined(separator: ", ")
+                syncLog.info("sidebar summary: rows=\(scan.allConversations.count) selected=\(q(scan.selectedConversation?.cleanTitle ?? "none")) flagged=[\(flaggedNames)]")
+            }
             guard let targetItem = scan.flaggedBackgroundConversations.first(where: { item in
                 !isConversationInCooldownOnWorker(item.cleanTitle, now: now)
             }) else {
