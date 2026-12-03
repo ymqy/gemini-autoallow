@@ -1,8 +1,7 @@
 import AppKit
 import ApplicationServices
-import Foundation
-
 import Darwin
+import Foundation
 
 public let defaultGeminiBundleID = "com.google.GeminiMacOS"
 public let defaultGeminiAppName = "Gemini"
@@ -66,6 +65,16 @@ public func axCopy(_ element: AXUIElement, _ attribute: String) -> AnyObject? {
     return error == .success ? value : nil
 }
 
+public func axElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    asAXElement(axCopy(element, attribute))
+}
+
+public func axIsElementValid(_ element: AXUIElement) -> Bool {
+    var value: AnyObject?
+    let error = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as String as CFString, &value)
+    return error != .invalidUIElement && error != .cannotComplete
+}
+
 public func axString(_ element: AXUIElement, _ attribute: String) -> String? {
     guard let value = axCopy(element, attribute) else { return nil }
     if let string = value as? String { return string }
@@ -92,6 +101,47 @@ public func axWindows(_ element: AXUIElement) -> [AXUIElement] {
         return []
     }
     return raw.compactMap(asAXElement)
+}
+
+/// Discovers windows using all standard AX application attributes (`AXWindows`,
+/// `AXMainWindow`, `AXFocusedWindow`, and `AXChildren` with role `AXWindow`) so
+/// windows remain reachable even when `kAXWindowsAttribute` omits off-Space windows.
+public func axAllDiscoverableWindows(of appElement: AXUIElement) -> [AXUIElement] {
+    var ordered: [AXUIElement] = []
+    var seen = Set<AXNodeRef>()
+
+    func add(_ candidate: AXUIElement?) {
+        guard let candidate else { return }
+        if seen.insert(AXNodeRef(candidate)).inserted {
+            ordered.append(candidate)
+        }
+    }
+
+    for win in axWindows(appElement) {
+        add(win)
+    }
+    add(axElement(appElement, kAXMainWindowAttribute as String))
+    add(axElement(appElement, kAXFocusedWindowAttribute as String))
+    for child in axChildren(appElement) {
+        if axString(child, kAXRoleAttribute as String) == (kAXWindowRole as String) {
+            add(child)
+        }
+    }
+    return ordered
+}
+
+/// Climbs parent links from an event node (such as an off-Space `AXHostingView`)
+/// to recover its enclosing `AXWindow`.
+public func axEnclosingWindow(of element: AXUIElement, maxHops: Int = 24) -> AXUIElement? {
+    var current: AXUIElement? = element
+    for _ in 0..<maxHops {
+        guard let node = current else { return nil }
+        if axString(node, kAXRoleAttribute as String) == (kAXWindowRole as String) {
+            return node
+        }
+        current = axParent(node)
+    }
+    return nil
 }
 
 public func axParent(_ element: AXUIElement) -> AXUIElement? {
@@ -148,9 +198,6 @@ public func truncate(_ text: String, _ limit: Int) -> String {
 
 // MARK: - Lazy accessibility tree mode
 
-/// WebKit / SwiftUI hosting views materialize full AX subtrees on demand or when
-/// AXEnhancedUserInterface is enabled. Phase 1 proved native container notifications
-/// arrive even while this remains false.
 public func enhancedUserInterface(_ appElement: AXUIElement) -> Bool? {
     axBool(appElement, "AXEnhancedUserInterface")
 }

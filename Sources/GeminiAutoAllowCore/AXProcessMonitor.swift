@@ -2,10 +2,11 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-/// Zero-polling AXObserver + NSWorkspace process lifecycle manager.
+/// Zero-polling AXObserver + NSWorkspace process & Mission Control Space lifecycle manager.
 /// - Attaches automatically when the target app launches or restarts (new PID).
-/// - Hooks newly created windows on demand via `kAXWindowCreatedNotification`.
-/// - Deduplicates watched AXUIElements via `Set<AXNodeRef>` and cleans up on `kAXUIElementDestroyedNotification`.
+/// - Caches known `AXWindow` references across Mission Control Space switches so
+///   background/off-Space windows remain scannable even when `kAXWindowsAttribute` returns `[]`.
+/// - Recovers off-Space window/container handles directly from incoming `AXLayoutChanged` nodes.
 public final class AXProcessMonitor {
     public struct Config: Sendable {
         public var bundleID: String?
@@ -33,12 +34,15 @@ public final class AXProcessMonitor {
     private let logger: SyncLogger
     private let onAttach: ((pid_t, AXUIElement) -> Void)?
     private let onDetach: ((pid_t) -> Void)?
+    private let onSpaceChange: (() -> Void)?
     private let onNotification: (pid_t, String, AXUIElement) -> Void
 
     private var currentPID: pid_t?
     private var currentAppElement: AXUIElement?
     private var observer: AXObserver?
     private var registeredNodes = Set<AXNodeRef>()
+    private var trackedWindows = Set<AXNodeRef>()
+    private var fallbackContainers = Set<AXNodeRef>()
     private var workspaceTokens: [NSObjectProtocol] = []
 
     private static let appNotifications: [String] = [
@@ -64,12 +68,14 @@ public final class AXProcessMonitor {
         logger: SyncLogger,
         onAttach: ((pid_t, AXUIElement) -> Void)? = nil,
         onDetach: ((pid_t) -> Void)? = nil,
+        onSpaceChange: (() -> Void)? = nil,
         onNotification: @escaping (pid_t, String, AXUIElement) -> Void
     ) {
         self.config = config
         self.logger = logger
         self.onAttach = onAttach
         self.onDetach = onDetach
+        self.onSpaceChange = onSpaceChange
         self.onNotification = onNotification
     }
 
@@ -104,8 +110,43 @@ public final class AXProcessMonitor {
         detachCurrent()
     }
 
+    /// Returns all scannable window/container roots across BOTH the current Space
+    /// and any inactive Mission Control Spaces (e.g. while watching fullscreen video).
+    public func activeAndOffSpaceScanRoots() -> [AXUIElement] {
+        guard let appEl = currentAppElement else { return [] }
+
+        // 1. Refresh from any currently discoverable windows on the app element.
+        for win in axAllDiscoverableWindows(of: appEl) {
+            registerWindowTree(win)
+        }
+
+        // 2. Prune closed/destroyed window handles while preserving off-Space live windows.
+        trackedWindows = trackedWindows.filter { axIsElementValid($0.element) }
+        if !trackedWindows.isEmpty {
+            // Put active-space windows first, followed by cached off-Space windows.
+            var ordered: [AXUIElement] = []
+            var seen = Set<AXNodeRef>()
+            for win in axWindows(appEl) {
+                let ref = AXNodeRef(win)
+                if seen.insert(ref).inserted {
+                    ordered.append(win)
+                }
+            }
+            for ref in trackedWindows where seen.insert(ref).inserted {
+                ordered.append(ref.element)
+            }
+            return ordered
+        }
+
+        // 3. Fallback: if Gemini started on another Space and only container notifications
+        // arrived before any AXWindow was directly seen, scan live container roots directly.
+        fallbackContainers = fallbackContainers.filter { axIsElementValid($0.element) }
+        return fallbackContainers.map(\.element)
+    }
+
     public func registerWindowTree(_ window: AXUIElement) {
         guard observer != nil else { return }
+        trackedWindows.insert(AXNodeRef(window))
         _ = registerIfNeeded(window, notifications: Self.windowNotifications)
 
         var budget = config.containerBudget
@@ -119,7 +160,6 @@ public final class AXProcessMonitor {
                     budget -= 1
                     let role = axString(child, kAXRoleAttribute as String) ?? ""
                     let subrole = axString(child, kAXSubroleAttribute as String) ?? ""
-                    // Watch structural layout hosts (AXHostingView, AXWebArea, AXScrollArea, AXSplitGroup, AXGroup)
                     if role == "AXGroup" || role == "AXScrollArea" || role == "AXWebArea" || role == "AXSplitGroup" || subrole == "AXHostingView" {
                         _ = registerIfNeeded(child, notifications: Self.containerNotifications)
                         next.append(child)
@@ -158,13 +198,26 @@ public final class AXProcessMonitor {
             let oldPID = app.processIdentifier
             self.detachCurrent()
             self.logger.info("target pid=\(oldPID) terminated; waiting for relaunch")
-            // Check if another instance is already running
             if let replacement = findRunningApp(bundleID: self.config.bundleID, name: self.config.appName) {
                 self.attach(to: replacement)
             }
         }
 
-        workspaceTokens = [launchToken, terminateToken]
+        // Pure event-driven Space change hook: caches any newly visible Gemini windows
+        // whenever the user switches Mission Control Spaces.
+        let spaceToken = nc.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, let appEl = self.currentAppElement else { return }
+            for win in axAllDiscoverableWindows(of: appEl) {
+                self.registerWindowTree(win)
+            }
+            self.onSpaceChange?()
+        }
+
+        workspaceTokens = [launchToken, terminateToken, spaceToken]
     }
 
     private func matchesTarget(_ app: NSRunningApplication) -> Bool {
@@ -207,7 +260,7 @@ public final class AXProcessMonitor {
         }
 
         _ = registerIfNeeded(appElement, notifications: Self.appNotifications)
-        let windows = axWindows(appElement)
+        let windows = axAllDiscoverableWindows(of: appElement)
         for window in windows {
             registerWindowTree(window)
         }
@@ -216,7 +269,7 @@ public final class AXProcessMonitor {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
 
         logger.info(
-            "attached pid=\(pid) bundle=\(app.bundleIdentifier ?? "?") windows=\(windows.count) watchedNodes=\(registeredNodes.count)"
+            "attached pid=\(pid) bundle=\(app.bundleIdentifier ?? "?") trackedWindows=\(trackedWindows.count) watchedNodes=\(registeredNodes.count)"
         )
         onAttach?(pid, appElement)
     }
@@ -231,6 +284,8 @@ public final class AXProcessMonitor {
         currentPID = nil
         currentAppElement = nil
         registeredNodes.removeAll()
+        trackedWindows.removeAll()
+        fallbackContainers.removeAll()
         if let oldPID {
             onDetach?(oldPID)
         }
@@ -252,7 +307,6 @@ public final class AXProcessMonitor {
             case .success, .notificationAlreadyRegistered:
                 added += 1
             case .notificationUnsupported, .invalidUIElement, .cannotComplete:
-                // Benign for ephemeral/non-supporting AX nodes; never spam logs.
                 break
             default:
                 logger.warn("register \(name) returned AXError \(error.rawValue)")
@@ -265,20 +319,32 @@ public final class AXProcessMonitor {
         guard let pid = currentPID else { return }
 
         if notification == (kAXUIElementDestroyedNotification as String) {
-            registeredNodes.remove(AXNodeRef(element))
+            let ref = AXNodeRef(element)
+            registeredNodes.remove(ref)
+            trackedWindows.remove(ref)
+            fallbackContainers.remove(ref)
             return
+        }
+
+        // Recover & cache the enclosing AXWindow from ANY incoming event node (works even
+        // when the window is on another Space and hidden from `kAXWindowsAttribute`).
+        if let win = axEnclosingWindow(of: element) {
+            registerWindowTree(win)
+        } else {
+            let role = axString(element, kAXRoleAttribute as String) ?? ""
+            let subrole = axString(element, kAXSubroleAttribute as String) ?? ""
+            if subrole == "AXHostingView" || role == "AXWebArea" || role == "AXScrollArea" {
+                fallbackContainers.insert(AXNodeRef(element))
+                _ = registerIfNeeded(element, notifications: Self.containerNotifications)
+            }
         }
 
         if notification == (kAXWindowCreatedNotification as String)
             || notification == (kAXMainWindowChangedNotification as String)
-            || notification == (kAXFocusedWindowChangedNotification as String) {
-            let role = axString(element, kAXRoleAttribute as String)
-            if role == (kAXWindowRole as String) {
-                registerWindowTree(element)
-            } else if let appEl = currentAppElement {
-                for win in axWindows(appEl) {
-                    registerWindowTree(win)
-                }
+            || notification == (kAXFocusedWindowChangedNotification as String),
+           let appEl = currentAppElement {
+            for win in axAllDiscoverableWindows(of: appEl) {
+                registerWindowTree(win)
             }
         }
 

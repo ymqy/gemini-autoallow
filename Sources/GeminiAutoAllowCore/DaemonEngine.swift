@@ -118,7 +118,7 @@ public struct PersistedUIState: Codable, Sendable {
     }
 
     public static var fileURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        realUserHomeDirectory()
             .appendingPathComponent(".config", isDirectory: true)
             .appendingPathComponent("gemini-autoallow", isDirectory: true)
             .appendingPathComponent("ui-state.json")
@@ -228,7 +228,6 @@ public final class AutoAllowEngine {
         monitor = nil
     }
 
-    /// Re-checks Accessibility permission on demand (e.g., when user opens menu bar or clicks retry).
     @discardableResult
     public func refreshTrustAndAttachment(promptTrust: Bool = false) -> Bool {
         let trusted = isTrustedAXClient(prompt: promptTrust)
@@ -301,16 +300,14 @@ public final class AutoAllowEngine {
             snapshot.runState = .untrusted
             return 0
         }
-        let appElement: AXUIElement?
-        if let attached = monitor?.attachedAppElement {
-            appElement = attached
-        } else if let app = findRunningApp(bundleID: config.bundleID, name: config.appName) {
-            appElement = AXUIElementCreateApplication(app.processIdentifier)
-        } else {
-            appElement = nil
+        if let monitor, monitor.attachedAppElement != nil {
+            return inspectRoots(monitor.activeAndOffSpaceScanRoots())
         }
-        guard let appElement else { return 0 }
-        return inspectAndAct(appElement: appElement)
+        if let app = findRunningApp(bundleID: config.bundleID, name: config.appName) {
+            let appEl = AXUIElementCreateApplication(app.processIdentifier)
+            return inspectRoots(axAllDiscoverableWindows(of: appEl))
+        }
+        return 0
     }
 
     // MARK: - Internal AX Observation & Scanning
@@ -323,13 +320,11 @@ public final class AutoAllowEngine {
                 enhanceAccessibility: config.enhanceAccessibility
             ),
             logger: syncLog,
-            onAttach: { [weak self] _, appElement in
+            onAttach: { [weak self] _, _ in
                 guard let self else { return }
                 self.recomputeRunState()
                 if !self.snapshot.isPaused {
-                    self.debouncer.schedule { [weak self] in
-                        self?.inspectAndAct(appElement: appElement)
-                    }
+                    self.scheduleDebouncedScan()
                 }
             },
             onDetach: { [weak self] _ in
@@ -337,6 +332,10 @@ public final class AutoAllowEngine {
                 self.debouncer.cancel()
                 self.cache.clearAll()
                 self.recomputeRunState()
+            },
+            onSpaceChange: { [weak self] in
+                guard let self, !self.snapshot.isPaused else { return }
+                self.scheduleDebouncedScan()
             },
             onNotification: { [weak self] _, notification, element in
                 guard let self, !self.snapshot.isPaused else { return }
@@ -362,14 +361,15 @@ public final class AutoAllowEngine {
 
     private func scheduleDebouncedScan() {
         debouncer.schedule { [weak self] in
-            guard let self, !self.snapshot.isPaused,
-                  let appEl = self.monitor?.attachedAppElement else { return }
-            self.inspectAndAct(appElement: appEl)
+            guard let self, !self.snapshot.isPaused, let monitor = self.monitor else { return }
+            self.inspectRoots(monitor.activeAndOffSpaceScanRoots())
         }
     }
 
     @discardableResult
-    private func inspectAndAct(appElement: AXUIElement) -> Int {
+    private func inspectRoots(_ roots: [AXUIElement]) -> Int {
+        guard !roots.isEmpty else { return 0 }
+
         var effectivePolicy = basePolicy
         effectivePolicy.mode = (snapshot.mode == .strict) ? .strictAllowlist : .standard
         let guardrail = CommandGuardrail(policy: effectivePolicy)
@@ -382,8 +382,8 @@ public final class AutoAllowEngine {
         )
 
         var handled = 0
-        for window in axWindows(appElement) {
-            guard let card = scanner.scanWindow(AXNodeRef(window)) else { continue }
+        for root in roots {
+            guard let card = scanner.scanWindow(AXNodeRef(root)) else { continue }
             if cache.shouldSkip(fingerprint: card.fingerprint) != nil {
                 continue
             }

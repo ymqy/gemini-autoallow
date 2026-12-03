@@ -179,8 +179,8 @@ let monitor = AXProcessMonitor(
             || notification == (kAXFocusedWindowChangedNotification as String)
             || !directMarker.isEmpty {
             debouncer.schedule {
-                guard let appEl = monitorRef?.attachedAppElement else { return }
-                for win in axWindows(appEl) {
+                guard let roots = monitorRef?.activeAndOffSpaceScanRoots() else { return }
+                for win in roots {
                     if let card = scanner.scanWindow(AXNodeRef(win)) {
                         guard seenFingerprints.insert(card.fingerprint).inserted else { continue }
                         stats.recordCard()
