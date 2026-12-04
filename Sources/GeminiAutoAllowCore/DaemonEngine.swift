@@ -198,7 +198,7 @@ public final class AutoAllowEngine: @unchecked Sendable {
             bundleID: String? = defaultGeminiBundleID,
             appName: String? = defaultGeminiAppName,
             debounceMs: Int = 300,
-            nodeBudget: Int = 450,
+            nodeBudget: Int = 600,
             enhanceAccessibility: Bool = false,
             allowWithoutDeny: Bool = false,
             maxHistoryCount: Int = 12,
@@ -745,7 +745,7 @@ public final class AutoAllowEngine: @unchecked Sendable {
                         $0.dryRunCount += 1
                         self.insertEntryIntoSnapshot(&$0, entry)
                     }
-                    let msg = "DRY-RUN ALLOW fp=\(card.fingerprint) visited=\(card.visitedNodes) cmd=\(q(preview))"
+                    let msg = "DRY-RUN ALLOW fp=\(card.fingerprint) btn=\(q(card.buttonLabel)) visited=\(card.visitedNodes) cmd=\(q(preview))"
                     syncLog.info(msg)
                     osLog.info("\(msg, privacy: .public)")
                     handled += 1
@@ -767,7 +767,7 @@ public final class AutoAllowEngine: @unchecked Sendable {
                             self.insertEntryIntoSnapshot(&$0, entry)
                         }
                         scheduleFlashClearOnWorker()
-                        let msg = "ALLOWED fp=\(card.fingerprint) visited=\(card.visitedNodes) cmd=\(q(preview))"
+                        let msg = "ALLOWED fp=\(card.fingerprint) btn=\(q(card.buttonLabel)) visited=\(card.visitedNodes) cmd=\(q(preview))"
                         syncLog.info(msg)
                         osLog.info("\(msg, privacy: .public)")
                         handled += 1

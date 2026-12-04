@@ -466,4 +466,104 @@ struct GeminiAutoAllowTests {
             texts: ["Calendar", "Meeting in 10 minutes"]
         ))
     }
+
+    @Test("ButtonKind ranks Always Allow above Allow Once and matches localized/English MCP consent buttons")
+    func mcpPermissionButtonPriorityAndMatching() {
+        // Always Allow (priority 3) — plain, checkmark-prefixed, and macOS SF Symbol PUA-prefixed
+        #expect(ButtonKind.allowPriority("始终允许") == 3)
+        #expect(ButtonKind.allowPriority("✓ 始终允许") == 3)
+        #expect(ButtonKind.allowPriority("\u{100185} 始终允许") == 3)
+        #expect(ButtonKind.allowPriority("Always allow") == 3)
+        #expect(ButtonKind.allowPriority("✓ Always allow") == 3)
+        #expect(ButtonKind.isAlwaysAllowLabel("✓ 始终允许"))
+
+        // Standard Allow (priority 2) vs Allow Once (priority 1)
+        #expect(ButtonKind.allowPriority("允许") == 2)
+        #expect(ButtonKind.allowPriority("Allow") == 2)
+        #expect(ButtonKind.allowPriority("允许一次") == 1)
+        #expect(ButtonKind.allowPriority("Allow once") == 1)
+
+        // Paired Deny labels including curly apostrophe Don’t allow and Chinese 不允许
+        #expect(ButtonKind.isDenyLabel("不允许"))
+        #expect(ButtonKind.isDenyLabel("Don’t allow"))
+        #expect(ButtonKind.isDenyLabel("Don't allow"))
+        #expect(ButtonKind.isDenyLabel("Don’t Allow"))
+
+        // Prose sentences in settings/captions must NOT match as action buttons
+        #expect(!ButtonKind.isDenyLabel("不允许上传文件。"))
+        #expect(!ButtonKind.isDenyLabel("始终不允许 Gemini 打开或使用这些应用"))
+        #expect(!ButtonKind.isAllowLabel("选择允许 Gemini 在此应用上执行操作，无需再询问。"))
+    }
+
+    @Test("CardScanner always selects 始终允许 over 允许一次 on MCP permission cards in any button order")
+    func mcpPermissionCardSelectsAlwaysAllow() {
+        // Case 1: Standard visual order [不允许, 允许一次, ✓ 始终允许]
+        let denyBtn = MockNode(id: 10, role: "AXButton", title: "不允许")
+        let allowOnceBtn = MockNode(id: 11, role: "AXButton", title: "允许一次")
+        let alwaysAllowBtn = MockNode(id: 12, role: "AXButton", title: "✓ 始终允许")
+
+        let cardGroup1 = MockNode(
+            id: 2,
+            role: "AXGroup",
+            children: [
+                MockNode(id: 3, role: "AXStaticText", value: "My Mac"),
+                MockNode(
+                    id: 4,
+                    role: "AXButton",
+                    title: "要允许 Gemini 使用“shell.exec”吗？"
+                ),
+                MockNode(
+                    id: 5,
+                    role: "AXStaticText",
+                    value: "选择允许 Gemini 在此应用上执行操作，无需再询问。"
+                ),
+                MockNode(id: 6, role: "AXButton", title: "查看权限"),
+                MockNode(id: 7, role: "AXGroup", children: [denyBtn, allowOnceBtn, alwaysAllowBtn]),
+            ]
+        )
+        let window1 = MockNode(id: 1, role: "AXWindow", title: "Gemini", children: [cardGroup1])
+
+        let scanner = CardScanner(reader: MockTreeReader())
+        let candidate1 = scanner.scanWindow(window1)
+        #expect(candidate1 != nil)
+        #expect(candidate1?.allowButton == alwaysAllowBtn)
+        #expect(candidate1?.hasPairedDeny == true)
+        #expect(ButtonKind.isAlwaysAllowLabel(candidate1?.buttonLabel ?? ""))
+
+        // Case 2: Reversed button order where `允许一次` is encountered first AND `始终允许` uses child AXStaticText
+        let compositeAlwaysAllowBtn = MockNode(
+            id: 22,
+            role: "AXButton",
+            children: [
+                MockNode(id: 23, role: "AXImage", desc: "checkmark"),
+                MockNode(id: 24, role: "AXStaticText", value: "始终允许"),
+            ]
+        )
+        let allowOnceTrailingBtn = MockNode(id: 25, role: "AXButton", title: "允许一次")
+        let englishDenyBtn = MockNode(id: 21, role: "AXButton", title: "Don’t allow")
+        let cardGroup2 = MockNode(
+            id: 20,
+            role: "AXGroup",
+            children: [
+                MockNode(id: 26, role: "AXStaticText", value: "My Mac"),
+                MockNode(id: 27, role: "AXStaticText", value: "Allow Gemini to use “shell.exec”?"),
+                MockNode(id: 28, role: "AXStaticText", value: "Select “Always allow” to let Gemini take action on this app without asking again."),
+                MockNode(id: 29, role: "AXGroup", children: [englishDenyBtn, compositeAlwaysAllowBtn, allowOnceTrailingBtn]),
+            ]
+        )
+        let window2 = MockNode(id: 19, role: "AXWindow", title: "Gemini", children: [cardGroup2])
+        let candidate2 = scanner.scanWindow(window2)
+        #expect(candidate2 != nil)
+        #expect(candidate2?.allowButton == compositeAlwaysAllowBtn)
+        #expect(candidate2?.buttonLabel == "始终允许")
+
+        // Guardrail allows MCP permission cards in BOTH standard and strictAllowlist modes
+        let texts1 = candidate1?.extractedTexts ?? []
+        let texts2 = candidate2?.extractedTexts ?? []
+        let standardGuardrail = CommandGuardrail(policy: GuardrailPolicy(mode: .standard))
+        let strictGuardrail = CommandGuardrail(policy: GuardrailPolicy(mode: .strictAllowlist))
+        #expect(standardGuardrail.evaluate(cardTexts: texts1).isAllowed)
+        #expect(strictGuardrail.evaluate(cardTexts: texts1).isAllowed)
+        #expect(strictGuardrail.evaluate(cardTexts: texts2).isAllowed)
+    }
 }

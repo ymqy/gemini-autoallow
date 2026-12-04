@@ -118,6 +118,10 @@ public struct CommandGuardrail: Sendable {
             return .block(reason: reason)
         }
 
+        if Self.isToolOrAppPermissionCard(fullText) {
+            return .allow(reason: "passed MCP/app permission card check")
+        }
+
         if policy.mode == .strictAllowlist {
             let strippedText = Self.stripNonExecutedHeredocs(fullText)
             let candidateLines = Self.extractLikelyCommandLines(
@@ -143,6 +147,23 @@ public struct CommandGuardrail: Sendable {
         }
 
         return .allow(reason: "passed high-risk blocklist")
+    }
+
+    private static func isToolOrAppPermissionCard(_ text: String) -> Bool {
+        let markers = [
+            "要允许 Gemini 使用",
+            "允許 Gemini 使用",
+            "在此应用上执行操作",
+            "对此应用执行操作",
+            "對此應用程式執行操作",
+            "查看权限",
+            "檢視權限",
+            "Allow Gemini to use",
+            "take action on this app",
+            "without asking again",
+            "View permissions",
+        ]
+        return markers.contains { text.localizedCaseInsensitiveContains($0) }
     }
 
     // MARK: - High-risk rules (quote-aware, heredoc-aware, container/SSH-aware & read/write aware)
