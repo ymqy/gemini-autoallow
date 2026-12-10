@@ -102,6 +102,19 @@ Gemini 桌面版没有暴露 CLI 的 `--approval-mode=yolo` 自动放行开关�
 </svg>
 ```
 
+## 自动构建与固定下载链接
+
+每次推送到 `main` 分支（或手动触发 `Build & Release` 工作流）时，GitHub Actions（`macos-15`）会自动运行 `swift test` 并打包最新产物覆盖更新至滚动 [`latest` Release](https://github.com/ymqy/gemini-autoallow/releases/tag/latest)，下载链接固定不变：
+
+- **DMG 安装镜像（arm64）**：`https://github.com/ymqy/gemini-autoallow/releases/download/latest/GeminiAutoAllow-arm64.dmg`
+- **App 压缩包（arm64）**：`https://github.com/ymqy/gemini-autoallow/releases/download/latest/GeminiAutoAllow-arm64.app.zip`
+- **SHA256 校验文件**：`https://github.com/ymqy/gemini-autoallow/releases/download/latest/SHA256SUMS.txt`
+
+> 提示：CI 产物使用 ad-hoc 签名。首次从浏览器下载后若 macOS Gatekeeper 提示“已损坏”或无法打开，可执行一次清除隔离属性：
+> ```sh
+> xattr -dr com.apple.quarantine /Applications/GeminiAutoAllow.app
+> ```
+
 ## 快速构建与安装
 
 ```sh

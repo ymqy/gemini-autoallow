@@ -1,0 +1,130 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-release:
+    name: Build macOS arm64 & Publish Latest Release
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          uname -m
+          swift --version
+
+      - name: Run unit tests
+        run: swift test --disable-sandbox
+
+      - name: Build and package release artifacts
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: ./scripts/build-release.sh --out-dir dist --arch arm64
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: GeminiAutoAllow-arm64
+          path: |
+            dist/GeminiAutoAllow-arm64.dmg
+            dist/GeminiAutoAllow-arm64.app.zip
+            dist/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish rolling latest GitHub Release
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+
+          APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/GeminiAutoAllow.app/Contents/Info.plist)"
+          SHORT_SHA="${SHA::7}"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          export APP_VERSION SHORT_SHA COMMIT_MSG BUILD_TIME
+
+          /usr/bin/python3 - <<'PY'
+          import os
+          import textwrap
+          from pathlib import Path
+
+          repo = os.environ["REPO"]
+          sha = os.environ["SHA"]
+          short_sha = os.environ["SHORT_SHA"]
+          run_id = os.environ["RUN_ID"]
+          app_version = os.environ["APP_VERSION"]
+          build_number = os.environ["BUILD_NUMBER"]
+          commit_msg = os.environ["COMMIT_MSG"]
+          build_time = os.environ["BUILD_TIME"]
+          sums = Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+
+          notes = textwrap.dedent(f"""\
+          ## Gemini AutoAllow — Latest Rolling Build
+
+          - **Version**: `{app_version}` (Build `{build_number}`)
+          - **Commit**: [`{short_sha}`](https://github.com/{repo}/commit/{sha}) — {commit_msg}
+          - **Built At**: `{build_time}`
+          - **Workflow Run**: https://github.com/{repo}/actions/runs/{run_id}
+
+          ### 固定下载链接（Fixed Download URLs）
+          - **DMG 安装镜像**: https://github.com/{repo}/releases/download/latest/GeminiAutoAllow-arm64.dmg
+          - **App 压缩包**: https://github.com/{repo}/releases/download/latest/GeminiAutoAllow-arm64.app.zip
+          - **SHA256 校验文件**: https://github.com/{repo}/releases/download/latest/SHA256SUMS.txt
+
+          > [!NOTE]
+          > 当前构建为 ad-hoc 签名包。首次从浏览器下载解压或拖拽到 `/Applications` 后若提示“已损坏”或无法打开，可执行一次：
+          > ```sh
+          > xattr -dr com.apple.quarantine /Applications/GeminiAutoAllow.app
+          > ```
+
+          ### SHA256 Checksums
+          ```text
+          __SHA256SUMS__
+          ```
+          """).replace("__SHA256SUMS__", sums)
+          Path("dist/release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+          git tag -f latest "$SHA"
+          git push --force origin refs/tags/latest
+
+          TITLE="Latest Build (${APP_VERSION} · ${SHORT_SHA})"
+          if gh release view latest -R "$REPO" >/dev/null 2>&1; then
+            gh release edit latest -R "$REPO" \
+              --title "$TITLE" \
+              --notes-file dist/release-notes.md \
+              --latest
+            gh release upload latest -R "$REPO" \
+              dist/GeminiAutoAllow-arm64.dmg \
+              dist/GeminiAutoAllow-arm64.app.zip \
+              dist/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create latest -R "$REPO" \
+              dist/GeminiAutoAllow-arm64.dmg \
+              dist/GeminiAutoAllow-arm64.app.zip \
+              dist/SHA256SUMS.txt \
+              --title "$TITLE" \
+              --notes-file dist/release-notes.md \
+              --latest
+          fi
