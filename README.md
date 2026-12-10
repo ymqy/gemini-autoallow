@@ -13,7 +13,7 @@ Gemini 桌面版没有暴露 CLI 的 `--approval-mode=yolo` 自动放行开关�
 | `cua-driver` `waitFor` 高频轮询 | 83~89% |
 | `gemini-autoallow` 事件驱动守护 | ~0.0% |
 
-### Phase 1 探针实证结论（`probe/phase1.log`）
+### Phase 1 探针实证结论
 
 1. **真实底层技术栈**：Gemini 桌面版（`com.google.GeminiMacOS`）为 **AppKit + SwiftUI（`NSHostingView`）+ `WKWebView`** 原生混合架构（惰性无障碍树合成，单次全树拉取约 0.8s CPU），必须采用事件驱动而非轮询。
 2. **无需开启 `AXEnhancedUserInterface`**：默认 `AXEnhancedUserInterface = false` 下系统仍会原生推送 `AXWindowCreated`、`AXFocusedUIElementChanged` 与容器层（`AXHostingView`）`AXLayoutChanged` 通知。

@@ -357,9 +357,12 @@ public final class AutoAllowEngine: @unchecked Sendable {
         try? FileManager.default.removeItem(at: triggerURL)
 
         let repoFileURL = configDir.appendingPathComponent("repo-path.txt")
-        let repoPath = (try? String(contentsOf: repoFileURL, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? realUserHomeDirectory().appendingPathComponent("projects/gemini-autoallow").path
+        guard let repoPath = (try? String(contentsOf: repoFileURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !repoPath.isEmpty else {
+            syncLog.warn("HOT-RELOAD ignored: missing ~/.config/gemini-autoallow/repo-path.txt")
+            return
+        }
         let scriptPath = (repoPath as NSString).appendingPathComponent("scripts/install-launchagent.sh")
 
         var st = stat()

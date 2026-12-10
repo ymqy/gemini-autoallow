@@ -2,5 +2,5 @@
 .swiftpm/
 *.xcodeproj
 .DS_Store
-probe/*.live.log
+probe/*.log
 dist/
