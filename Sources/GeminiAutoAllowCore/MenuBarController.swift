@@ -172,7 +172,8 @@ public final class MenuBarController: NSObject, NSApplicationDelegate, NSMenuDel
             button.title = spec.badgeText.isEmpty ? "GA" : "GA \(spec.badgeText)"
         }
         button.appearsDisabled = false
-        button.toolTip = spec.accessibilityLabel
+        // Avoid macOS 27.2 MenuBarAgent stuck NSStatusItem tooltip bug (FB25538547).
+        button.toolTip = nil
     }
 
     // MARK: - Instant Menu Construction (0 AX IPC, 0 disk I/O on @MainActor)
